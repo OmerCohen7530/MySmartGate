@@ -18,3 +18,6 @@ build/
 
 # OS files
 .DS_Store
+
+# Firmware credentials (template: firmware/include/secrets.example.h)
+firmware/include/secrets.h

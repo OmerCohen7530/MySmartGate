@@ -1,0 +1,165 @@
+'use client';
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import type { RealtimeChannel } from '@supabase/supabase-js';
+import { CircleCheck, DoorOpen, TriangleAlert } from 'lucide-react';
+import { triggerOpenGateAction } from '@/app/actions/gates';
+import { createClient } from '@/lib/supabase/client';
+import { cn } from '@/lib/utils';
+
+type Phase =
+  | { kind: 'idle' }
+  | { kind: 'sending' }
+  | { kind: 'opened' }
+  | { kind: 'timeout' }
+  | { kind: 'error'; message: string };
+
+const CONFIRM_TIMEOUT_MS = 10_000;
+const OPENED_RESET_MS = 3_000;
+const TIMEOUT_MESSAGE = 'Device did not confirm in time — check gate power/Wi-Fi';
+
+/**
+ * The big OPEN button. Flow:
+ *   tap → triggerOpenGateAction (server: 5 s debounce + insert pending event) → subscribe to
+ *   postgres_changes on gate_events id=eq.<eventId> → "Opened!" when status becomes 'executed'.
+ */
+export function OpenGateButton({ gateId, gateName }: { gateId: string; gateName: string }) {
+  const router = useRouter();
+  const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
+  const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null);
+  const channelRef = useRef<RealtimeChannel | null>(null);
+  const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  const cleanup = useCallback(() => {
+    timersRef.current.forEach(clearTimeout);
+    timersRef.current = [];
+    if (channelRef.current && supabaseRef.current) supabaseRef.current.removeChannel(channelRef.current);
+    channelRef.current = null;
+  }, []);
+
+  // The dashboard renders this with key={gateId}, so switching gates remounts a fresh button.
+  useEffect(() => cleanup, [cleanup]);
+
+  const later = useCallback((fn: () => void, ms: number) => {
+    timersRef.current.push(setTimeout(fn, ms));
+  }, []);
+
+  const onExecuted = useCallback(() => {
+    cleanup();
+    setPhase({ kind: 'opened' });
+    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) navigator.vibrate?.([40, 60, 40]);
+    router.refresh(); // audit log
+    later(() => setPhase({ kind: 'idle' }), OPENED_RESET_MS);
+  }, [cleanup, later, router]);
+
+  const handleOpen = async () => {
+    if (phase.kind === 'sending') return;
+    cleanup();
+    setPhase({ kind: 'sending' });
+    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) navigator.vibrate?.(20);
+
+    let res: Awaited<ReturnType<typeof triggerOpenGateAction>>;
+    try {
+      res = await triggerOpenGateAction(gateId);
+    } catch {
+      res = { ok: false, error: 'No connection. Check your internet and try again.' };
+    }
+    if (!res.ok) {
+      setPhase({ kind: 'error', message: res.error });
+      later(() => setPhase((p) => (p.kind === 'error' ? { kind: 'idle' } : p)), 5000);
+      return;
+    }
+
+    const eventId = res.eventId;
+    const supabase = (supabaseRef.current ??= createClient());
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      onExecuted();
+    };
+
+    const channel = supabase
+      .channel(`gate-event:${eventId}`)
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'gate_events', filter: `id=eq.${eventId}` },
+        (payload) => {
+          const status = (payload.new as { status?: string }).status;
+          if (status === 'executed') finish();
+        },
+      )
+      .subscribe(async (status) => {
+        if (status !== 'SUBSCRIBED') return;
+        // The device can be faster than our subscription: catch an update we may have missed.
+        const { data } = await supabase.from('gate_events').select('status').eq('id', eventId).maybeSingle();
+        if (data?.status === 'executed') finish();
+      });
+    channelRef.current = channel;
+
+    later(() => {
+      if (!done) setPhase({ kind: 'timeout' });
+      // Keep listening a bit longer: a late confirmation still flips the button to "Opened!".
+      later(() => {
+        if (!done) {
+          cleanup();
+          router.refresh();
+        }
+      }, 20_000);
+    }, CONFIRM_TIMEOUT_MS);
+  };
+
+  const sending = phase.kind === 'sending';
+  const opened = phase.kind === 'opened';
+  const warn = phase.kind === 'timeout' || phase.kind === 'error';
+
+  return (
+    <div className="flex flex-col items-center gap-5">
+      <div className="relative">
+        {sending && <span className="animate-gate-ping absolute inset-0 rounded-full bg-emerald-400/40" aria-hidden />}
+        <button
+          type="button"
+          onClick={handleOpen}
+          disabled={sending}
+          aria-label={`Open ${gateName}`}
+          className={cn(
+            'relative flex h-60 w-60 select-none flex-col items-center justify-center gap-3 rounded-full border-4',
+            'text-2xl font-extrabold tracking-wide shadow-2xl transition-all duration-300 active:scale-95',
+            'focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-emerald-300/50',
+            phase.kind === 'idle' && 'border-emerald-300/40 bg-gradient-to-b from-emerald-400 to-emerald-600 text-black shadow-emerald-500/30',
+            sending && 'cursor-wait border-emerald-300/30 bg-emerald-900/60 text-emerald-200',
+            opened && 'scale-105 border-emerald-200 bg-emerald-300 text-black shadow-emerald-300/50',
+            warn && 'border-amber-300/40 bg-gradient-to-b from-amber-400 to-amber-600 text-black shadow-amber-500/20',
+          )}
+        >
+          {sending ? (
+            <span className="h-14 w-14 animate-spin rounded-full border-4 border-emerald-200/20 border-t-emerald-200" aria-hidden />
+          ) : opened ? (
+            <CircleCheck className="h-16 w-16" aria-hidden />
+          ) : warn ? (
+            <TriangleAlert className="h-16 w-16" aria-hidden />
+          ) : (
+            <DoorOpen className="h-16 w-16" aria-hidden />
+          )}
+          <span>{sending ? 'Sending…' : opened ? 'Opened!' : warn ? 'Try again' : 'OPEN GATE'}</span>
+        </button>
+      </div>
+
+      <p
+        role="status"
+        aria-live="assertive"
+        className={cn(
+          'min-h-12 max-w-xs text-center text-sm',
+          warn ? 'text-amber-300' : opened ? 'text-emerald-300' : 'text-white/50',
+        )}
+      >
+        {phase.kind === 'idle' && 'Tap to open. The gate closes by itself.'}
+        {sending && 'Sending command…'}
+        {opened && 'Gate Opened!'}
+        {phase.kind === 'timeout' && TIMEOUT_MESSAGE}
+        {phase.kind === 'error' && phase.message}
+      </p>
+    </div>
+  );
+}
