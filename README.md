@@ -8,6 +8,7 @@
 
 End-to-end IoT system: a mobile-first PWA, a serverless Postgres backend with realtime messaging, and ESP32 firmware that drives a 433 MHz RF transmitter.
 
+[![CI](https://github.com/OmerCohen7530/MySmartGate/actions/workflows/ci.yml/badge.svg)](https://github.com/OmerCohen7530/MySmartGate/actions/workflows/ci.yml)
 ![Next.js](https://img.shields.io/badge/Next.js_16-000000?logo=nextdotjs&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS_4-06B6D4?logo=tailwindcss&logoColor=white)
@@ -35,6 +36,24 @@ From the phone, a user taps **OPEN GATE**. The request goes through the backend,
 - **Multi-user access control.** Owner / admin / member roles, add members by phone number, and shareable 48-hour **magic invite links** (one-tap WhatsApp share) that redeem automatically after sign-up.
 - **Installable mobile PWA.** Dark, high-contrast, one-handed UI with large touch targets, designed to be used from a car. It handles right-to-left (Hebrew) user content.
 - **Audit log.** The last 10 openings per gate (who, when, outcome), updated live when another member opens the gate.
+
+---
+
+## Engineering highlights
+
+What this project demonstrates, end to end, from the database to the radio:
+
+| Area | In this project |
+|---|---|
+| **System design & architecture** | Event-driven architecture across three tiers (mobile PWA, serverless backend, embedded device), with documented trade-offs ([design decisions](#key-design-decisions)) |
+| **Distributed systems** | At-most-once command execution: server-side debounce, atomic claim in Postgres, stale-command rejection on a single clock (the database's), reconnect and re-join handling |
+| **Real-time systems** | WebSockets (Phoenix protocol, implemented by hand on the ESP32), pub/sub Broadcast, Presence, Change Data Capture to the UI |
+| **Security engineering** | Least privilege (the device holds only the public key + its own gate's secret), `SECURITY DEFINER` RPC, Row-Level Security, RBAC (owner / admin / member), input validation, one-time secret display, no secrets in git |
+| **Full-stack web** | Next.js 16 App Router, React 19 Server Components & Server Actions, Partial Prerendering, TypeScript, Tailwind CSS, installable PWA |
+| **Backend & data** | PostgreSQL schema design, PL/pgSQL triggers & functions, Supabase Auth with email confirmation |
+| **Embedded systems** | C++ on ESP32: non-blocking event loop, Wi-Fi reconnect with exponential backoff, NTP, TLS, sub-GHz RF (CC1101, OOK) |
+| **Quality & DevOps** | Unit tests (Node test runner), GitHub Actions CI building both the web app and the firmware on every push |
+| **AI-assisted engineering** | Built with an AI coding agent working against written specs and project memory ([details](#ai-assisted-development)) |
 
 ---
 
@@ -203,7 +222,9 @@ MySmartGate/
 ├── firmware/                    ESP32 + CC1101
 │   ├── src/main.cpp             Wi-Fi, Realtime client, RPC claim, RF
 │   └── include/                 config.h (wiring), secrets.example.h
-└── CLAUDE.md                    Architecture notes and conventions
+├── .github/workflows/ci.yml     CI: web (type-check, lint, test, build) + firmware build
+├── MySmartGate.code-workspace   VS Code multi-root workspace (web + firmware)
+└── CLAUDE.md                    Project memory for the AI coding agent
 ```
 
 ---
@@ -243,7 +264,9 @@ SUPABASE_SERVICE_ROLE_KEY=<service role key>   # server-only, never exposed to t
 
 ```bash
 npm run dev      # http://localhost:3000
-npm run build    # production build (type-check + lint + prerender)
+npm test         # unit tests (Node's built-in test runner)
+npm run lint     # ESLint
+npm run build    # production build (type-check + prerender)
 ```
 
 ### 3. Firmware
@@ -265,6 +288,26 @@ npm run build    # production build (type-check + lint + prerender)
 
 ---
 
+## Testing & CI
+
+- **Unit tests** (`web/lib/utils.test.mts`) cover phone normalization to E.164, input validators (UUIDs, invite tokens), role checks and time formatting. They run on Node's built-in test runner with no extra dependencies.
+- **GitHub Actions** ([`ci.yml`](.github/workflows/ci.yml)) runs on every push and pull request:
+  - **web:** type-check → lint → unit tests → production build
+  - **firmware:** a full PlatformIO build for the ESP32, using the credentials template
+
+---
+
+## AI-assisted development
+
+This project was built using an **agentic, AI-assisted workflow** with Claude Code. I acted as the architect and reviewer; the coding agent wrote most of the implementation against my specs.
+
+- **Spec-driven:** I wrote the requirements as explicit architectural constraints: open-only gate model, 5-second server debounce, Presence instead of heartbeat rows, secret handling, roles.
+- **Project memory:** [`CLAUDE.md`](CLAUDE.md) records the architecture, schema, channel names and conventions, so every agent session starts with the same context and follows the same rules.
+- **Human in the loop:** I reviewed the design decisions, including the move from `postgres_changes` to a broadcast plus `SECURITY DEFINER` claim RPC for the device, after a security review of RLS with the anon key.
+- **Verification over trust:** generated code is gated by type-checking, linting, unit tests and CI builds of both the web app and the firmware.
+
+---
+
 ## Security
 
 - `SUPABASE_SERVICE_ROLE_KEY` is used only in server code (`import 'server-only'`) and is never sent to the browser.
@@ -277,7 +320,6 @@ npm run build    # production build (type-check + lint + prerender)
 
 ## Roadmap
 
-- [ ] Hebrew UI localization
 - [ ] Web Push notifications when a gate is opened
 - [ ] OTA firmware updates
 - [ ] Scheduled / time-limited access for guests
