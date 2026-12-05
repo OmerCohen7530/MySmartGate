@@ -1,0 +1,34 @@
+{
+  // Open this file in VS Code (File > Open Workspace from File...).
+  // Each sub-project is its own folder so PlatformIO and IntelliSense find firmware/platformio.ini,
+  // and ESLint/TypeScript find web/package.json.
+  "folders": [
+    { "name": "firmware (ESP32)", "path": "firmware" },
+    { "name": "web (Next.js)", "path": "web" },
+    { "name": "MySmartGate (root)", "path": "." }
+  ],
+  "settings": {
+    "files.exclude": {
+      "**/.pio": true,
+      "**/.next": true,
+      "**/node_modules": true
+    },
+    "search.exclude": {
+      "**/.pio": true,
+      "**/.next": true,
+      "**/node_modules": true,
+      "**/package-lock.json": true
+    },
+    "typescript.tsdk": "web/node_modules/typescript/lib",
+    "eslint.workingDirectories": ["web"],
+    "C_Cpp.default.cppStandard": "gnu++17"
+  },
+  "extensions": {
+    "recommendations": [
+      "platformio.platformio-ide",
+      "ms-vscode.cpptools",
+      "dbaeumer.vscode-eslint",
+      "bradlc.vscode-tailwindcss"
+    ]
+  }
+}
