@@ -6,6 +6,7 @@ import { redirect } from 'next/navigation';
 import { createClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { getSessionUser } from '@/lib/auth';
+import { isDevModeUnlocked } from '@/lib/dev-mode';
 import {
   getGateDeviceStatus,
   getMembershipRole,
@@ -46,12 +47,14 @@ const isAssignableRole = (r: unknown): r is Exclude<GateRole, 'owner'> => r === 
 // Gates
 // ---------------------------------------------------------------------------------------------
 
-export async function createGateAction(name: string): Promise<ActionResult> {
+/** `simulated` (Developer Mode only): a gate for the CLI virtual ESP32, flagged is_simulated. */
+export async function createGateAction(name: string, simulated = false): Promise<ActionResult> {
   const user = await getSessionUser();
   if (!user) return NOT_SIGNED_IN;
 
   const gateName = (name ?? '').trim();
   if (gateName.length < 2 || gateName.length > 60) return fail('Gate name must be 2–60 characters.');
+  if (simulated && !(await isDevModeUnlocked(user.id))) return fail('Unlock Developer Mode to create a simulated gate.');
 
   // Generated here so the id is known without a RETURNING (which RLS SELECT could block).
   // No device secret: the ESP32 gets one by pairing with a 6-digit code from the gate settings.
@@ -59,7 +62,9 @@ export async function createGateAction(name: string): Promise<ActionResult> {
 
   // Inserted as the user so the `on_gate_created` trigger and RLS see auth.uid().
   const supabase = await createClient();
-  const { error } = await supabase.from('gates').insert({ id: gateId, name: gateName, owner_id: user.id });
+  const { error } = await supabase
+    .from('gates')
+    .insert({ id: gateId, name: gateName, owner_id: user.id, is_simulated: simulated === true });
   if (error) return fail('Could not create the gate. Please try again.');
 
   // Belt and braces: make sure the creator is the owner even if the trigger did not run.
@@ -72,7 +77,7 @@ export async function createGateAction(name: string): Promise<ActionResult> {
   }
 
   revalidatePath('/');
-  redirect(`/?gate=${gateId}`);
+  redirect(`/gates/${gateId}/setup`);
 }
 
 export async function triggerOpenGateAction(gateId: string): Promise<ActionResult<{ eventId: string }>> {
@@ -341,4 +346,18 @@ export async function getRfLearnSessionAction(
     revalidatePath(`/gates/${gateId}/settings`);
   }
   return { ok: true, session };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Onboarding (/gates/[id]/setup)
+// ---------------------------------------------------------------------------------------------
+
+export type GateSetupStatus = { paired: boolean; lastSeenAt: string | null; rfLearned: boolean };
+
+/** Polled by the setup stepper to advance on its own when the device pairs / learns the remote. */
+export async function getGateSetupStatusAction(gateId: string): Promise<ActionResult<{ status: GateSetupStatus }>> {
+  const auth = await requireManager(gateId);
+  if (auth.error) return auth.error;
+  const d = await getGateDeviceStatus(gateId);
+  return { ok: true, status: { paired: d.paired, lastSeenAt: d.lastSeenAt, rfLearned: !!d.rf } };
 }

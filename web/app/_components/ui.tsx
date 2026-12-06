@@ -93,3 +93,18 @@ export function BrandMark() {
     </div>
   );
 }
+
+/** Marks a simulated gate (Developer Mode, virtual ESP32). */
+export function SimBadge({ className }: { className?: string }) {
+  return (
+    <span
+      title="Simulated gate (virtual ESP32)"
+      className={cn(
+        'inline-flex items-center rounded-md border border-fuchsia-400/40 bg-fuchsia-400/10 px-1.5 py-px font-mono text-[10px] font-bold tracking-wider text-fuchsia-300',
+        className,
+      )}
+    >
+      SIM
+    </span>
+  );
+}

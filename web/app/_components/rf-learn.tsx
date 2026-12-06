@@ -246,7 +246,7 @@ function Captured({ session, gateId, gateName, onDone }: { session: RfLearnSessi
       <div className="animate-pop-in my-6 flex h-24 w-24 items-center justify-center rounded-full bg-emerald-400/15">
         <CircleCheck className="h-14 w-14 text-emerald-400" aria-hidden />
       </div>
-      <p className="text-lg font-bold">Remote learned!</p>
+      <p className="text-lg font-bold">Remote saved!</p>
       <dl className="mt-3 grid w-full grid-cols-3 gap-2 text-sm">
         {[
           ['Code', session.rfCodeHint ?? '—'],

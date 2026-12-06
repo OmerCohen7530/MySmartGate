@@ -4,7 +4,7 @@ import { Cpu, History, Plus, RadioTower, Settings, Ticket } from 'lucide-react';
 import { requireUser } from '@/lib/auth';
 import { getGateDeviceStatus, getRecentEvents, listUserGates, type GateDeviceStatus, type GateEventRow } from '@/lib/gates';
 import { canManage, cn, formatDateTime, type EventStatus } from '@/lib/utils';
-import { BrandMark, Card, iconButtonClass, PageLoading, primaryButtonClass, RoleBadge } from './_components/ui';
+import { BrandMark, Card, iconButtonClass, PageLoading, primaryButtonClass, RoleBadge, SimBadge } from './_components/ui';
 import { OpenGateButton } from './_components/open-gate-button';
 import { PresenceBadge } from './_components/presence-badge';
 import { LiveEventsRefresher } from './_components/live-events-refresher';
@@ -60,6 +60,7 @@ async function Dashboard({ searchParams }: { searchParams: PageProps<'/'>['searc
               )}
             >
               <span dir="auto">{g.name}</span>
+              {g.simulated && <SimBadge className="ms-1.5" />}
             </Link>
           ))}
           <Link
@@ -74,12 +75,15 @@ async function Dashboard({ searchParams }: { searchParams: PageProps<'/'>['searc
 
       <div className="mb-2 flex items-center justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="truncate text-2xl font-bold" dir="auto">
-            {gate.name}
+          <h1 className="flex items-center gap-2 text-2xl font-bold">
+            <span className="truncate" dir="auto">
+              {gate.name}
+            </span>
+            {gate.simulated && <SimBadge />}
           </h1>
           <div className="mt-1 flex flex-wrap items-center gap-2">
             <RoleBadge role={gate.role} />
-            <DeviceActivity device={device} pairHref={manager ? `/gates/${gate.id}/settings` : undefined} />
+            <DeviceActivity device={device} pairHref={manager ? `/gates/${gate.id}/setup` : undefined} />
           </div>
         </div>
         <PresenceBadge gateId={gate.id} />

@@ -66,6 +66,18 @@ Read `web/node_modules/next/dist/docs/` before using a Next API — it differs f
    (`insertOpenEvent` in `lib/gates.ts`). Guests can't use `postgres_changes` (RLS), so the guest button
    polls `guestEventStatusAction`.
 
+## Developer Mode & simulated gates
+
+- `/gates/new` has a **Developer Mode** switch. Turning it on asks for a PIN checked only in
+  `unlockDevModeAction` (`app/actions/dev.ts`) against the server env `DEV_MODE_PIN` (in `web/.env.local`
+  and the Vercel project env; never in code or client bundles). 5 wrong PINs per user → 15 min lock
+  (`dev_mode_unlock_attempts`). Success sets the httpOnly cookie `msg_dev_mode` =
+  `<userId>.<expiresMs>.<HMAC-SHA256>` (7 days, key = service-role key, `lib/dev-cookie.ts`).
+- Unlocked → "Create Simulated Gate" (`gates.is_simulated = true`, `SIM` badge). Simulated gates use the
+  exact same pairing / learning / opening flow, driven by `node scripts/esp32-sim.mjs --fresh`.
+- After creating any gate the app goes to `/gates/[id]/setup`: Pair controller → Learn remote → Done.
+  The stepper polls `getGateSetupStatusAction` every 2 s and advances by itself.
+
 ## Realtime channels
 
 | Topic                    | Who joins             | What                                                          |
@@ -96,7 +108,8 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
   `001_device_rpc.sql` (claim RPC +
   broadcast trigger), `002_pairing_and_guest_passes.sql` (hashed secrets, pairing, `device_boot_checkin`,
   `last_seen_at`, guest passes), `003_rf_learning.sql` (`rf_learn_sessions`, learn RPCs, `gates.rf_*`,
-  `device_boot_checkin(..., p_has_rf, p_rf_bits, p_rf_protocol)`). Run a migration **before** deploying
+  `device_boot_checkin(..., p_has_rf, p_rf_bits, p_rf_protocol)`), `004_developer_mode_and_sim_gates.sql`
+  (`gates.is_simulated`, `dev_mode_unlock_attempts`). Run a migration **before** deploying
   web code that depends on it.
 
 ## Data access conventions (`web/`)
@@ -157,6 +170,7 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
 - Open flow: broadcast `open_request` → local freshness check (if NTP synced) → `device_claim_event` RPC
   → on `"executed"` send the learned fixed code on the FS1000A (RCSwitch, 12 repeats).
 - Rolling-code remotes cannot be replayed; this design assumes a fixed-code receiver.
-- `scripts/esp32-sim.mjs` mirrors the device protocol (`--pair <code>` → `.sim-nvs.json`, git-ignored;
-  no args → check-in, presence, claim + simulated RF log, answers `learn_rf_start` with a random 24-bit
-  code after 2 s). Keep it in step with the firmware.
+- `scripts/esp32-sim.mjs` mirrors the device protocol. `--fresh` (or no `.sim-nvs.json`) → setup mode:
+  prompts in the terminal for the 6-digit code → `/api/device/pair` → `.sim-nvs.json` (git-ignored) →
+  online (check-in, presence, both channels). Answers `learn_rf_start` after 3 s with code 5592405
+  (24-bit, protocol 1, 350 µs) and logs `[rf-tx]` on every claimed open. Keep it in step with the firmware.

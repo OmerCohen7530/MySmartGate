@@ -17,7 +17,7 @@ import {
  * returned from here.
  */
 
-export type UserGate = { id: string; name: string; role: GateRole };
+export type UserGate = { id: string; name: string; role: GateRole; simulated: boolean };
 
 export type GateEventRow = {
   id: string;
@@ -59,15 +59,16 @@ export async function listUserGates(userId: string): Promise<UserGate[]> {
   const admin = createAdminClient();
   const { data, error } = await admin
     .from('gate_members')
-    .select('role, gates(id, name)')
+    .select('role, gates(id, name, is_simulated)')
     .eq('user_id', userId);
   if (error) throw new Error(`gate list failed: ${error.message}`);
 
-  type Row = { role: GateRole; gates: { id: string; name: string } | { id: string; name: string }[] | null };
+  type G = { id: string; name: string; is_simulated: boolean | null };
+  type Row = { role: GateRole; gates: G | G[] | null };
   return ((data ?? []) as Row[])
     .map((r) => {
       const g = Array.isArray(r.gates) ? r.gates[0] : r.gates;
-      return g ? { id: g.id, name: g.name, role: r.role } : null;
+      return g ? { id: g.id, name: g.name, role: r.role, simulated: !!g.is_simulated } : null;
     })
     .filter((g): g is UserGate => g !== null)
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -194,6 +195,8 @@ export type GateDeviceStatus = {
   label: string;
   /** Expiry of a pairing code that is still valid, else null. */
   pairingExpiresAt: string | null;
+  /** Created in Developer Mode for the CLI simulator (virtual ESP32). */
+  simulated: boolean;
   /** The device reported a learned remote code (the code itself never leaves the device). */
   rf: { learnedAt: string; bits: number | null; protocol: number | null } | null;
 };
@@ -202,7 +205,7 @@ export async function getGateDeviceStatus(gateId: string): Promise<GateDeviceSta
   const admin = createAdminClient();
   const { data, error } = await admin
     .from('gates')
-    .select('device_secret_hash, last_seen_at, pairing_expires_at, rf_learned_at, rf_bits, rf_protocol')
+    .select('device_secret_hash, last_seen_at, pairing_expires_at, rf_learned_at, rf_bits, rf_protocol, is_simulated')
     .eq('id', gateId)
     .maybeSingle();
   if (error) throw new Error(`device status lookup failed: ${error.message}`);
@@ -220,7 +223,7 @@ export async function getGateDeviceStatus(gateId: string): Promise<GateDeviceSta
   const rf = data?.rf_learned_at
     ? { learnedAt: data.rf_learned_at as string, bits: data.rf_bits as number | null, protocol: data.rf_protocol as number | null }
     : null;
-  return { paired, lastSeenAt, label, pairingExpiresAt, rf };
+  return { paired, lastSeenAt, label, pairingExpiresAt, rf, simulated: !!data?.is_simulated };
 }
 
 // ---------------------------------------------------------------------------------------------

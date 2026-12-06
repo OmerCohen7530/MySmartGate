@@ -2,17 +2,21 @@
 // MySmartGate — ESP32 hardware simulator. Speaks the same protocol as firmware/src/main.cpp, so the
 // web app (dashboard and guest passes) gets real "Opened!" confirmations without any hardware.
 //
-//   node scripts/esp32-sim.mjs --pair 123-456 [--url http://localhost:3000]   pair, save .sim-nvs.json
-//   node scripts/esp32-sim.mjs                                                 run (normal mode)
-//   node scripts/esp32-sim.mjs --reset                                         forget the pairing
+//   node scripts/esp32-sim.mjs --fresh [--url http://localhost:3000]   brand-new ESP32: wipe NVS, setup mode
+//   node scripts/esp32-sim.mjs                                           run (setup mode first if not paired)
+//   node scripts/esp32-sim.mjs --pair 123-456                            pair non-interactively, then exit
+//   node scripts/esp32-sim.mjs --reset                                   forget everything (hold BOOT 5 s)
 //
-// It also answers `learn_rf_start` (the app's "Learn remote") by "capturing" a random 24-bit code
-// after 2 s. Like the real device it will not claim open requests until a remote was learned.
+// Setup mode asks in the terminal for the 6-digit pairing code shown in the app, pairs through
+// POST /api/device/pair and goes straight online. It answers `learn_rf_start` (the app's "Start Remote
+// Scan") by "hearing" a remote press after 3 s. Like the real device it does not claim open requests
+// until a remote was learned.
 //
 // .sim-nvs.json plays the ESP32's NVS. It holds the device secret: it is git-ignored and chmod 600.
 // Needs Node 22+ (global fetch/WebSocket) and `npm install` in web/ (for @supabase/supabase-js).
 
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -25,7 +29,9 @@ const EVENT_MAX_AGE_S = 15;
 const PRESENCE_KEY = 'device';
 
 const RF_REPEAT = 12;
-const RF_LEARN_DELAY_MS = 2000; // the simulated "press" on the remote
+const RF_LEARN_DELAY_MS = 3000; // the simulated "press" on the remote
+// What the virtual remote "sends": a typical fixed-code 24-bit remote (0x555555).
+const SIM_REMOTE = { code: 5592405, bits: 24, protocol: 1, pulseUs: 350 };
 const hasRf = (nvs) => Number(nvs.rf_code) > 0 && Number(nvs.rf_bits) > 0;
 const codeHint = (code) => {
   const s = String(code);
@@ -41,12 +47,13 @@ const { values } = parseArgs({
     pair: { type: 'string' },
     url: { type: 'string' },
     reset: { type: 'boolean' },
+    fresh: { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
   },
 });
 
 if (values.help) {
-  console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 12).join('\n'));
+  console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 17).join('\n'));
   process.exit(0);
 }
 
@@ -56,8 +63,37 @@ if (values.reset) {
   process.exit(0);
 }
 
-if (values.pair !== undefined) await pair(values.pair, values.url ?? DEFAULT_API_BASE_URL);
-else await run();
+const apiBaseUrl = values.url ?? DEFAULT_API_BASE_URL;
+if (values.fresh) {
+  rmSync(NVS_FILE, { force: true });
+  log('boot', 'factory-fresh ESP32 (NVS empty)');
+}
+if (values.pair !== undefined) {
+  await pair(values.pair, apiBaseUrl).catch((e) => fail(e.message));
+} else {
+  if (!existsSync(NVS_FILE)) await setupMode(apiBaseUrl);
+  await run();
+}
+
+// Interactive setup mode: what the captive portal does on the real device.
+async function setupMode(base) {
+  console.log('');
+  log('setup', `Powered on in Setup Mode (server ${base})`);
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    for (;;) {
+      const answer = await rl.question('\n  Enter the 6-digit pairing code from your iPhone: ');
+      try {
+        await pair(answer, base);
+        return;
+      } catch (e) {
+        log('setup', `${e.message} Try again.`);
+      }
+    }
+  } finally {
+    rl.close();
+  }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Setup mode: POST the 6-digit code to /api/device/pair, store the answer in "NVS"
@@ -65,7 +101,7 @@ else await run();
 
 async function pair(rawCode, apiBaseUrl) {
   const code = rawCode.replace(/[\s-]/g, '');
-  if (!/^\d{6}$/.test(code)) fail('The pairing code has 6 digits, like 123-456.');
+  if (!/^\d{6}$/.test(code)) throw new Error('The pairing code has 6 digits, like 123-456.');
   const base = apiBaseUrl.replace(/\/+$/, '');
 
   log('setup', `pairing with ${base} ...`);
@@ -77,11 +113,11 @@ async function pair(rawCode, apiBaseUrl) {
       body: JSON.stringify({ pairing_code: code }),
     });
   } catch (e) {
-    fail(`Could not reach ${base}: ${e.message}`);
+    throw new Error(`Could not reach ${base}: ${e.message}.`);
   }
-  if (res.status === 404) fail('The pairing code is wrong or expired. Generate a new one in the app.');
-  if (res.status === 429) fail('Too many wrong codes. Wait 10 minutes and try again.');
-  if (!res.ok) fail(`Server error (HTTP ${res.status}).`);
+  if (res.status === 404) throw new Error('The pairing code is wrong or expired. Generate a new one in the app.');
+  if (res.status === 429) throw new Error('Too many wrong codes. Wait 10 minutes and try again.');
+  if (!res.ok) throw new Error(`Server error (HTTP ${res.status}).`);
 
   const body = await res.json();
   const nvs = {
@@ -92,11 +128,11 @@ async function pair(rawCode, apiBaseUrl) {
     supabase_url: body.supabase_url,
     supabase_anon_key: body.supabase_anon_key,
   };
-  if (!nvs.gate_id || !nvs.device_secret || !nvs.supabase_url || !nvs.supabase_anon_key) fail('Incomplete server response.');
+  if (!nvs.gate_id || !nvs.device_secret || !nvs.supabase_url || !nvs.supabase_anon_key) throw new Error('Incomplete server response.');
 
   saveNvs(nvs);
   log('setup', `paired with gate ${nvs.gate_id}. Saved to .sim-nvs.json`);
-  log('setup', 'start the device with: node scripts/esp32-sim.mjs');
+  if (values.pair !== undefined) log('setup', 'start the device with: node scripts/esp32-sim.mjs');
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -104,7 +140,6 @@ async function pair(rawCode, apiBaseUrl) {
 // ---------------------------------------------------------------------------------------------
 
 async function run() {
-  if (!existsSync(NVS_FILE)) fail('Not paired. Run: node scripts/esp32-sim.mjs --pair <6-digit-code>');
   const nvs = JSON.parse(readFileSync(NVS_FILE, 'utf8'));
   const { createClient } = await loadSupabase();
 
@@ -122,7 +157,7 @@ async function run() {
   });
   if (checkin.error) {
     log('checkin', `rejected: ${checkin.error.message}`);
-    if (checkin.error.code === '28000') fail('This device is no longer paired. Run --reset, then --pair with a new code.');
+    if (checkin.error.code === '28000') fail('This device is no longer paired. Run it again with --fresh and a new code.');
   } else {
     log('checkin', `ok (${hasRf(nvs) ? `remote ${codeHint(nvs.rf_code)} learned` : 'no remote learned yet - use "Learn remote" in the app'})`);
   }
@@ -189,9 +224,9 @@ async function handleOpenRequest(supabase, nvs, payload, seen) {
   log('open', `claim -> ${data}`);
   if (data === 'executed') {
     log(
-      'rf',
-      `>>> OPEN burst on FS1000A (GPIO 4): RCSwitch protocol ${nvs.rf_protocol}, ` +
-        `code ${codeHint(nvs.rf_code)} (${nvs.rf_bits} bits), pulse ${nvs.rf_pulse_us} us x${RF_REPEAT}`,
+      'rf-tx',
+      `>>> Transmitting 433MHz code ${nvs.rf_code} (${nvs.rf_bits}-bit, proto ${nvs.rf_protocol}) ` +
+        `on FS1000A GPIO 4, pulse ${nvs.rf_pulse_us} us x${RF_REPEAT}`,
     );
   }
 }
@@ -209,13 +244,13 @@ async function handleLearnStart(supabase, channel, nvs, payload) {
   log('learn', `claim ${sessionId} -> ${claim.error ? claim.error.message : claim.data}`);
   if (claim.error || claim.data !== 'listening') return;
 
-  log('learn', 'MX-RM-5V receiver on (GPIO 27). Simulating a press on the remote...');
+  log('rf-rx', 'Listening for 433MHz remote signal... (MX-RM-5V on GPIO 27, simulated press in 3 s)');
   await new Promise((r) => setTimeout(r, RF_LEARN_DELAY_MS));
 
-  const cap = { code: 0x100000 + Math.floor(Math.random() * 0xefffff), bits: 24, protocol: 1, pulseUs: 320 + Math.floor(Math.random() * 60) };
+  const cap = { ...SIM_REMOTE };
   Object.assign(nvs, { rf_code: cap.code, rf_bits: cap.bits, rf_protocol: cap.protocol, rf_pulse_us: cap.pulseUs });
   saveNvs(nvs);
-  log('learn', `captured ${codeHint(cap.code)}, ${cap.bits} bits, protocol ${cap.protocol}, ${cap.pulseUs} us - saved to NVS`);
+  log('rf-rx', `Captured code ${cap.code} (${cap.bits}-bit, proto ${cap.protocol}, pulse ${cap.pulseUs} us) - saved to .sim-nvs.json`);
 
   const fin = await supabase.rpc('device_finish_rf_learn', {
     p_gate_id: nvs.gate_id,

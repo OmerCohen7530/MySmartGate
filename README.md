@@ -344,11 +344,11 @@ Hold **BOOT** for 5 seconds at any time to wipe the device and start setup again
 ### 4. No hardware? Use the simulator
 
 ```bash
-node scripts/esp32-sim.mjs --pair 123-456   # code from the app; saves .sim-nvs.json (git-ignored)
-node scripts/esp32-sim.mjs                  # online: check-in, presence, remote learning, claims opens
+node scripts/esp32-sim.mjs --fresh   # brand-new virtual ESP32: asks for the 6-digit code from the app,
+                                     # then goes online (check-in, presence, remote learning, opens)
 ```
 
-Add `--url http://localhost:3000` to pair against a local dev server.
+Add `--url http://localhost:3000` to pair against a local dev server. In the app, unlock **Developer Mode** on the *New gate* screen (PIN from `DEV_MODE_PIN`) to create gates marked `SIM` for the simulator.
 
 > **Note:** the firmware replays a **fixed-code** remote. Rolling-code (e.g. KeeLoq) receivers cannot be controlled by signal replay.
 
