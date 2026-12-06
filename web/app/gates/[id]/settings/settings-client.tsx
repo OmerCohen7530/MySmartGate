@@ -2,11 +2,19 @@
 
 import { useState, useTransition, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
-import { Link2, MessageCircle, Trash2, UserPlus } from 'lucide-react';
-import { addMemberByPhoneAction, createInviteLinkAction, removeMemberAction } from '@/app/actions/gates';
+import { Cpu, Link2, MessageCircle, Trash2, UserPlus } from 'lucide-react';
+import {
+  addMemberByPhoneAction,
+  cancelPairingCodeAction,
+  createInviteLinkAction,
+  generatePairingCodeAction,
+  removeMemberAction,
+  revokeGuestPassAction,
+} from '@/app/actions/gates';
+import { Countdown } from '@/app/_components/countdown';
 import { Alert, Card, Field, inputClass, primaryButtonClass, secondaryButtonClass, Spinner } from '@/app/_components/ui';
 import { CopyButton } from '@/app/_components/copy-button';
-import { cn, formatTimeUntil, type GateRole } from '@/lib/utils';
+import { cn, formatPairingCode, formatTimeUntil, type GateRole } from '@/lib/utils';
 
 type AssignableRole = Exclude<GateRole, 'owner'>;
 
@@ -144,6 +152,118 @@ export function RemoveMemberButton({ gateId, userId, name }: { gateId: string; u
       className={cn(secondaryButtonClass, 'h-11 w-11 min-h-11 shrink-0 p-0 text-red-300 hover:bg-red-500/10')}
     >
       {pending ? <Spinner className="h-4 w-4" /> : <Trash2 className="h-4 w-4" aria-hidden />}
+    </button>
+  );
+}
+
+/**
+ * "Pair / Replace ESP32 Device": a 6-digit, 10-minute, single-use code to type into the ESP32's
+ * MySmartGate-Setup portal. The code exists only in this component's state: the DB keeps its hash.
+ */
+export function PairDeviceCard({
+  gateId,
+  paired,
+  statusLabel,
+  pendingExpiresAt,
+}: {
+  gateId: string;
+  paired: boolean;
+  statusLabel: string;
+  pendingExpiresAt: string | null;
+}) {
+  const router = useRouter();
+  const [code, setCode] = useState<{ code: string; expiresAt: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [pending, startTransition] = useTransition();
+
+  const generate = () => {
+    if (paired && !code && !window.confirm('Pairing a new device disconnects the current one. Continue?')) return;
+    setError(null);
+    startTransition(async () => {
+      const res = await generatePairingCodeAction(gateId);
+      if (!res.ok) return setError(res.error);
+      setCode({ code: res.code, expiresAt: res.expiresAt });
+    });
+  };
+
+  const cancel = () => {
+    startTransition(async () => {
+      await cancelPairingCodeAction(gateId);
+      setCode(null);
+      router.refresh();
+    });
+  };
+
+  return (
+    <Card className="space-y-4">
+      <h2 className="flex items-center gap-2 font-semibold">
+        <Cpu className="h-5 w-5 text-emerald-400" aria-hidden /> {paired ? 'Replace ESP32 device' : 'Pair ESP32 device'}
+      </h2>
+      <p className="text-sm text-white/50">
+        <span className={cn('font-medium', paired ? 'text-white/80' : 'text-amber-300')}>{statusLabel}.</span>{' '}
+        Power the ESP32, join the <span className="font-mono text-white/70">MySmartGate-Setup</span> Wi-Fi from your phone
+        and enter your home Wi-Fi and this code.
+      </p>
+
+      {code ? (
+        <div className="space-y-3 text-center">
+          <p
+            className="rounded-2xl border border-emerald-400/30 bg-emerald-400/5 py-5 font-mono text-4xl font-bold tracking-[0.2em] text-emerald-200"
+            dir="ltr"
+            aria-label={`Pairing code ${code.code.split('').join(' ')}`}
+          >
+            {formatPairingCode(code.code)}
+          </p>
+          <p className="text-sm text-white/50">
+            Expires in <Countdown until={code.expiresAt} expiredText="0:00 — generate a new one" /> · works once
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            <button type="button" onClick={generate} disabled={pending} className={secondaryButtonClass}>
+              New code
+            </button>
+            <button type="button" onClick={cancel} disabled={pending} className={secondaryButtonClass}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          {pendingExpiresAt && (
+            <p className="text-xs text-white/40">
+              A code created earlier is still valid for <Countdown until={pendingExpiresAt} />. Generating a new one replaces it.
+            </p>
+          )}
+          <button type="button" onClick={generate} disabled={pending} className={primaryButtonClass}>
+            {pending ? <Spinner className="border-black/20 border-t-black" /> : 'Generate 6-digit pairing code'}
+          </button>
+        </>
+      )}
+      {error && <Alert kind="error">{error}</Alert>}
+    </Card>
+  );
+}
+
+export function RevokeGuestPassButton({ gateId, passId, label }: { gateId: string; passId: string; label: string }) {
+  const router = useRouter();
+  const [pending, startTransition] = useTransition();
+
+  const revoke = () => {
+    if (!window.confirm(`Revoke the guest pass for ${label}? The link stops working right away.`)) return;
+    startTransition(async () => {
+      const res = await revokeGuestPassAction(gateId, passId);
+      if (!res.ok) window.alert(res.error);
+      router.refresh();
+    });
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={revoke}
+      disabled={pending}
+      className={cn(secondaryButtonClass, 'min-h-10 shrink-0 px-3 text-sm text-red-300 hover:bg-red-500/10')}
+    >
+      {pending ? <Spinner className="h-4 w-4" /> : 'Revoke'}
     </button>
   );
 }

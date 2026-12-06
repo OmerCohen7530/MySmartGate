@@ -3,6 +3,12 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   canManage,
+  formatCountdown,
+  formatPairingCode,
+  formatTimeAgo,
+  isValidGuestToken,
+  normalizeGuestLabel,
+  normalizePairingCode,
   formatPhoneForDisplay,
   formatTimeUntil,
   isUuid,
@@ -107,5 +113,58 @@ describe('formatTimeUntil', () => {
 describe('presenceTopic', () => {
   it('matches the channel the firmware joins', () => {
     assert.equal(presenceTopic('abc'), 'gate-presence:abc');
+  });
+});
+
+describe('pairing codes', () => {
+  it('normalizes typed codes', () => {
+    assert.equal(normalizePairingCode('123-456'), '123456');
+    assert.equal(normalizePairingCode(' 012 345 '), '012345');
+    assert.equal(normalizePairingCode('000000'), '000000');
+  });
+  it('rejects anything but 6 digits', () => {
+    for (const v of ['', '12345', '1234567', '12a456', null, undefined, {}, '١٢٣٤٥٦']) {
+      assert.equal(normalizePairingCode(v), null, String(v));
+    }
+  });
+  it('formats as XXX-XXX', () => {
+    assert.equal(formatPairingCode('012345'), '012-345');
+  });
+});
+
+describe('formatTimeAgo', () => {
+  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const ago = (ms: number) => new Date(now - ms).toISOString();
+  it('buckets seconds, minutes, hours, days', () => {
+    assert.equal(formatTimeAgo(ago(30_000), now), 'just now');
+    assert.equal(formatTimeAgo(ago(5 * 60_000), now), '5m ago');
+    assert.equal(formatTimeAgo(ago(3 * 3_600_000), now), '3h ago');
+    assert.equal(formatTimeAgo(ago(2 * 86_400_000), now), '2d ago');
+  });
+  it('treats clock skew into the future as just now', () => {
+    assert.equal(formatTimeAgo(new Date(now + 5000).toISOString(), now), 'just now');
+  });
+});
+
+describe('formatCountdown', () => {
+  it('formats m:ss and h:mm:ss', () => {
+    assert.equal(formatCountdown(9 * 60_000 + 41_000), '9:41');
+    assert.equal(formatCountdown(3_723_000), '1:02:03');
+    assert.equal(formatCountdown(-5), '0:00');
+  });
+});
+
+describe('guest passes', () => {
+  it('accepts 32-byte base64url tokens only', () => {
+    assert.equal(isValidGuestToken('A'.repeat(43)), true);
+    assert.equal(isValidGuestToken('A'.repeat(42)), false);
+    assert.equal(isValidGuestToken('A'.repeat(42) + '/'), false);
+    assert.equal(isValidGuestToken(undefined), false);
+  });
+  it('normalizes labels', () => {
+    assert.equal(normalizeGuestLabel('  Courier   DHL '), 'Courier DHL');
+    assert.equal(normalizeGuestLabel('   '), null);
+    assert.equal(normalizeGuestLabel('x'.repeat(41)), null);
+    assert.equal(normalizeGuestLabel(42), null);
   });
 });

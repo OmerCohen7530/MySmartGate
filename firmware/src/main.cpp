@@ -1,16 +1,20 @@
 // MySmartGate — ESP32 + CC1101 gate controller
 //
-// Flow (see /CLAUDE.md):
-//   1. Wi-Fi with backoff reconnect, NTP for event freshness checks.
-//   2. One WSS connection to Supabase Realtime (Phoenix protocol vsn 1.0.0):
-//        - realtime:gate-presence:<GATE_ID>  -> Presence, tracked under key "device" => dashboard "Online"
-//        - realtime:gate-device:<GATE_ID>    -> Broadcast "open_request" sent by a DB trigger on every
-//                                               new pending gate_events row
-//   3. On open_request: local freshness check -> claim the event via RPC device_claim_event
-//      (checks DEVICE_SECRET, status and age on DB time, sets status='executed') -> pulse RF.
-//      RF is sent only after a successful claim, so a forged broadcast cannot open the gate.
+// No credentials are compiled in. Boot:
+//   - NVS has no Wi-Fi/gate credentials -> setup mode: open AP "MySmartGate-Setup" + captive portal
+//     (setup_portal.cpp). The owner enters Wi-Fi, the 6-digit pairing code from the app and the server
+//     URL; the device pairs via POST /api/device/pair, stores everything in NVS and reboots.
+//   - Otherwise normal mode (see /CLAUDE.md):
+//       1. Wi-Fi with backoff reconnect (no Wi-Fi within 20 s of boot -> setup portal), NTP.
+//       2. device_boot_checkin RPC once per boot (gates.last_seen_at). No periodic heartbeat rows.
+//       3. One WSS connection to Supabase Realtime (Phoenix protocol vsn 1.0.0):
+//            realtime:gate-presence:<gate_id> -> Presence, key "device" => dashboard "Online"
+//            realtime:gate-device:<gate_id>   -> Broadcast "open_request" from a DB trigger
+//       4. On open_request: local freshness check -> claim via device_claim_event RPC (checks the
+//          device secret, status and age on DB time) -> pulse RF only if the claim says "executed".
+//   - Holding BOOT (GPIO 0) for 5 s at any time wipes NVS and reboots into setup mode.
 //
-// Everything runs from loop() without blocking waits, except the short HTTPS claim and RF burst.
+// Everything runs from loop() without blocking waits, except short HTTPS calls and the RF burst.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -23,11 +27,13 @@
 #include <time.h>
 
 #include "config.h"
+#include "device_store.h"
+#include "setup_portal.h"
 
-#if __has_include("secrets.h")
-#include "secrets.h"
+#if __has_include("rf_config.h")
+#include "rf_config.h"
 #else
-#error "Missing include/secrets.h: copy include/secrets.example.h to include/secrets.h and fill it in."
+#error "Missing include/rf_config.h: copy include/rf_config.example.h to include/rf_config.h and set your remote's code."
 #endif
 
 #ifndef FIRMWARE_VERSION
@@ -38,11 +44,15 @@
 // Globals
 // ---------------------------------------------------------------------------------------------
 
+static DeviceConfig cfg;          // loaded from NVS in setup()
+static bool setupMode = false;
+static String supabaseHost;
+
 static WebSocketsClient ws;
 static RCSwitch rf;
 
-static const String PRESENCE_TOPIC = String("realtime:gate-presence:") + GATE_ID;
-static const String DEVICE_TOPIC   = String("realtime:gate-device:") + GATE_ID;
+static String PRESENCE_TOPIC;
+static String DEVICE_TOPIC;
 
 struct Channel {
   const String *topic;
@@ -79,7 +89,7 @@ static uint8_t recentPos = 0;
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-static bool isJwt(const char *key) { return strncmp(key, "eyJ", 3) == 0; }
+static bool isJwt(const String &key) { return key.startsWith("eyJ"); }
 
 static bool timeSynced() { return time(nullptr) > 1700000000; }  // after Nov 2023
 
@@ -163,8 +173,8 @@ static void rfPulseOpen() {
 // Supabase RPC: claim the event (pending -> executed) before pulsing
 // ---------------------------------------------------------------------------------------------
 
-// Returns the RPC's text result: "executed", "expired", "already_executed", "not_found", or "" on error.
-static String claimEvent(const String &eventId) {
+// POST /rest/v1/rpc/<fn>. Returns the HTTP status (or <0 on transport error); `resp` gets the body.
+static int callRpc(const char *fn, JsonDocument &body, String &resp) {
   WiFiClientSecure tls;
 #ifdef SUPABASE_ROOT_CA
   tls.setCACert(SUPABASE_ROOT_CA);
@@ -175,34 +185,65 @@ static String claimEvent(const String &eventId) {
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.setConnectTimeout(HTTP_TIMEOUT_MS);
 
-  String url = String("https://") + SUPABASE_HOST + "/rest/v1/rpc/device_claim_event";
+  String url = String("https://") + supabaseHost + "/rest/v1/rpc/" + fn;
   if (!http.begin(tls, url)) {
     Serial.println("[rpc] begin failed");
-    return "";
+    return -1;
   }
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("apikey", SUPABASE_ANON_KEY);
-  if (isJwt(SUPABASE_ANON_KEY)) http.addHeader("Authorization", String("Bearer ") + SUPABASE_ANON_KEY);
+  http.addHeader("apikey", cfg.supabaseAnonKey);
+  if (isJwt(cfg.supabaseAnonKey)) http.addHeader("Authorization", String("Bearer ") + cfg.supabaseAnonKey);
 
-  JsonDocument body;
-  body["p_gate_id"] = GATE_ID;
-  body["p_device_secret"] = DEVICE_SECRET;
-  body["p_event_id"] = eventId;
   String payload;
   serializeJson(body, payload);
-
   int code = http.POST(payload);
-  String resp = http.getString();
+  resp = http.getString();
   http.end();
-
-  if (code != 200) {
-    // Never log the request body: it contains DEVICE_SECRET.
-    Serial.printf("[rpc] HTTP %d: %s\n", code, resp.c_str());
-    return "";
-  }
   resp.trim();
   if (resp.startsWith("\"") && resp.endsWith("\"")) resp = resp.substring(1, resp.length() - 1);
+  return code;
+}
+
+// Returns the RPC's text result: "executed", "expired", "already_executed", "not_found", or "" on error.
+static String claimEvent(const String &eventId) {
+  JsonDocument body;
+  body["p_gate_id"] = cfg.gateId;
+  body["p_device_secret"] = cfg.deviceSecret;
+  body["p_event_id"] = eventId;
+  String resp;
+  int code = callRpc("device_claim_event", body, resp);
+  if (code != 200) {
+    // Never log the request body: it contains the device secret.
+    Serial.printf("[rpc] claim HTTP %d: %s\n", code, resp.c_str());
+    return "";
+  }
   return resp;
+}
+
+// Once per boot: stamps gates.last_seen_at. Retried while the API is unreachable.
+static bool checkinDone = false;
+static unsigned long lastCheckinAttempt = 0;
+
+static void bootCheckinTick() {
+  if (checkinDone || WiFi.status() != WL_CONNECTED) return;
+  if (lastCheckinAttempt && millis() - lastCheckinAttempt < CHECKIN_RETRY_MS) return;
+  lastCheckinAttempt = millis();
+
+  JsonDocument body;
+  body["p_gate_id"] = cfg.gateId;
+  body["p_device_secret"] = cfg.deviceSecret;
+  String resp;
+  int code = callRpc("device_boot_checkin", body, resp);
+  if (code == 200) {
+    checkinDone = true;
+    Serial.println("[checkin] ok");
+  } else if (code == 401 || code == 403) {
+    checkinDone = true;  // do not hammer: this device was replaced or unpaired
+    Serial.println("[checkin] credentials rejected - this device is no longer paired. Hold BOOT 5 s to set it up again.");
+    blink(5, 150);
+  } else {
+    Serial.printf("[checkin] HTTP %d - retrying in %lus\n", code, CHECKIN_RETRY_MS / 1000);
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -280,7 +321,7 @@ static void joinChannel(Channel &ch) {
   config["presence"]["enabled"] = ch.presence;
   config["postgres_changes"].to<JsonArray>();
   config["private"] = false;
-  if (isJwt(SUPABASE_ANON_KEY)) payload["access_token"] = SUPABASE_ANON_KEY;
+  if (isJwt(cfg.supabaseAnonKey)) payload["access_token"] = cfg.supabaseAnonKey;
 
   ch.joinRef = nextRef();
   ch.lastJoinAttempt = millis();
@@ -367,7 +408,7 @@ static void handleMessage(const uint8_t *data, size_t len) {
     if (strcmp(bEvent, "open_request") != 0) return;
     JsonVariant p = payload["payload"];
     const char *gateId = p["gate_id"] | "";
-    if (strcmp(gateId, GATE_ID) != 0) return;
+    if (cfg.gateId != gateId) return;
     enqueueOpenRequest(String(p["event_id"] | ""), String(p["created_at"] | ""));
     return;
   }
@@ -409,11 +450,11 @@ static void onWsEvent(WStype_t type, uint8_t *payload, size_t length) {
 }
 
 static void realtimeStart() {
-  String path = String("/realtime/v1/websocket?apikey=") + SUPABASE_ANON_KEY + "&vsn=1.0.0";
+  String path = String("/realtime/v1/websocket?apikey=") + cfg.supabaseAnonKey + "&vsn=1.0.0";
 #ifdef SUPABASE_ROOT_CA
-  ws.beginSslWithCA(SUPABASE_HOST, 443, path.c_str(), SUPABASE_ROOT_CA);
+  ws.beginSslWithCA(supabaseHost.c_str(), 443, path.c_str(), SUPABASE_ROOT_CA);
 #else
-  ws.beginSSL(SUPABASE_HOST, 443, path.c_str());  // encrypted, certificate not verified
+  ws.beginSSL(supabaseHost.c_str(), 443, path.c_str());  // encrypted, certificate not verified
 #endif
   ws.onEvent(onWsEvent);
   ws.setReconnectInterval(WS_RECONNECT_MS);
@@ -448,6 +489,14 @@ static unsigned long wifiLastAttempt = 0;
 static unsigned long wifiBackoff = WIFI_BACKOFF_MIN_MS;
 static unsigned long wifiDownSince = 0;
 static bool wifiWasConnected = false;
+static bool wifiEverConnected = false;
+static unsigned long bootMs = 0;
+
+static void enterSetupMode(const String &reason) {
+  if (wsStarted) ws.disconnect();
+  setupMode = true;
+  SetupPortal::begin(cfg, reason);
+}
 
 static void wifiTick() {
   unsigned long now = millis();
@@ -456,6 +505,7 @@ static void wifiTick() {
   if (up) {
     if (!wifiWasConnected) {
       wifiWasConnected = true;
+      wifiEverConnected = true;
       wifiBackoff = WIFI_BACKOFF_MIN_MS;
       Serial.printf("[wifi] connected %s RSSI %d\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
       configTime(0, 0, "pool.ntp.org", "time.google.com");  // UTC
@@ -469,6 +519,10 @@ static void wifiTick() {
     wifiWasConnected = false;
     Serial.println("[wifi] lost connection");
   }
+  if (!wifiEverConnected && now - bootMs > WIFI_CONNECT_TIMEOUT_MS) {
+    enterSetupMode("Could not connect to \"" + cfg.wifiSsid + "\". Check the Wi-Fi, or enter new details.");
+    return;
+  }
   if (!wifiDownSince) wifiDownSince = now;
   if (now - wifiDownSince > WIFI_RESTART_AFTER_MS) {
     Serial.println("[wifi] down too long - restarting");
@@ -477,10 +531,30 @@ static void wifiTick() {
   }
   if (now - wifiLastAttempt >= wifiBackoff) {
     wifiLastAttempt = now;
-    Serial.printf("[wifi] connecting to %s (next retry in %lus)\n", WIFI_SSID, wifiBackoff / 1000);
+    Serial.printf("[wifi] connecting to %s (next retry in %lus)\n", cfg.wifiSsid.c_str(), wifiBackoff / 1000);
     WiFi.disconnect();
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
     wifiBackoff = min(wifiBackoff * 2, (unsigned long)WIFI_BACKOFF_MAX_MS);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Factory reset: hold BOOT (GPIO 0) for 5 s
+// ---------------------------------------------------------------------------------------------
+
+static unsigned long bootPressedSince = 0;
+
+static void factoryResetTick() {
+  if (digitalRead(PIN_BOOT_BUTTON) == LOW) {
+    if (!bootPressedSince) bootPressedSince = millis();
+    if (millis() - bootPressedSince >= FACTORY_RESET_HOLD_MS) {
+      Serial.println("[reset] BOOT held - clearing NVS and rebooting into setup mode");
+      DeviceStore::clear();
+      blink(10, 50);
+      ESP.restart();
+    }
+  } else {
+    bootPressedSince = 0;
   }
 }
 
@@ -491,25 +565,47 @@ static void wifiTick() {
 void setup() {
   Serial.begin(115200);
   delay(200);
+  bootMs = millis();
   pinMode(PIN_STATUS_LED, OUTPUT);
   digitalWrite(PIN_STATUS_LED, LOW);
-  Serial.printf("\nMySmartGate firmware %s - gate %s\n", FIRMWARE_VERSION, GATE_ID);
+  pinMode(PIN_BOOT_BUTTON, INPUT_PULLUP);
 
   setenv("TZ", "UTC0", 1);
   tzset();
 
+  cfg = DeviceStore::load();
+  Serial.printf("\nMySmartGate firmware %s\n", FIRMWARE_VERSION);
+
   rfSetup();
+
+  if (!cfg.isProvisioned()) {
+    enterSetupMode(cfg.hasWifi() ? "This controller is not paired with a gate yet." : "");
+    return;
+  }
+
+  supabaseHost = cfg.supabaseHost();
+  PRESENCE_TOPIC = "realtime:gate-presence:" + cfg.gateId;
+  DEVICE_TOPIC = "realtime:gate-device:" + cfg.gateId;
+  Serial.printf("gate %s via %s\n", cfg.gateId.c_str(), supabaseHost.c_str());
 
   WiFi.mode(WIFI_STA);
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
   WiFi.setSleep(false);  // lower latency for incoming commands
   wifiLastAttempt = millis();
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
 }
 
 void loop() {
+  factoryResetTick();
+  if (setupMode) {
+    SetupPortal::loop();
+    delay(1);
+    return;
+  }
   wifiTick();
+  if (setupMode) return;  // wifiTick may have switched to the portal
+  bootCheckinTick();
   if (wsStarted) ws.loop();
   realtimeTick();
   processQueue();

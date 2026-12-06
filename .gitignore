@@ -19,5 +19,9 @@ build/
 # OS files
 .DS_Store
 
-# Firmware credentials (template: firmware/include/secrets.example.h)
+# Firmware RF code (template: firmware/include/rf_config.example.h)
+firmware/include/rf_config.h
 firmware/include/secrets.h
+
+# ESP32 simulator NVS (scripts/esp32-sim.mjs)
+.sim-nvs.json

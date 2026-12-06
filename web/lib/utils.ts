@@ -117,3 +117,67 @@ export const INVITE_TTL_HOURS = 48;
 export const presenceTopic = (gateId: string) => `gate-presence:${gateId}`;
 /** Presence key the ESP32 tracks itself under. */
 export const DEVICE_PRESENCE_KEY = 'device';
+
+// ---------------------------------------------------------------------------------------------
+// Device pairing
+// ---------------------------------------------------------------------------------------------
+
+export const PAIRING_TTL_MINUTES = 10;
+
+/** "123456" -> "123-456". */
+export function formatPairingCode(code: string): string {
+  return code.length === 6 ? `${code.slice(0, 3)}-${code.slice(3)}` : code;
+}
+
+/** Accepts "123-456", "123 456", "123456"; returns the 6 digits or null. */
+export function normalizePairingCode(raw: unknown): string | null {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+  const digits = String(raw).replace(/[\s-]/g, '');
+  return /^\d{6}$/.test(digits) ? digits : null;
+}
+
+/** "just now" / "5m ago" / "3h ago" / "2d ago" for last_seen_at. */
+export function formatTimeAgo(iso: string, now: number = Date.now()): string {
+  const s = Math.max(0, Math.round((now - new Date(iso).getTime()) / 1000));
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86_400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86_400)}d ago`;
+}
+
+/** "9:41" / "1:02:03" countdown from milliseconds. */
+export function formatCountdown(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Guest passes
+// ---------------------------------------------------------------------------------------------
+
+export const GUEST_PASS_PRESETS = [
+  { id: '1h', label: '1 hour', hours: 1 },
+  { id: '4h', label: '4 hours', hours: 4 },
+  { id: '24h', label: '24 hours', hours: 24 },
+  { id: '7d', label: '7 days', hours: 24 * 7 },
+] as const;
+export type GuestPassPreset = (typeof GUEST_PASS_PRESETS)[number]['id'];
+
+/** A guest pass may last at most 30 days. */
+export const GUEST_PASS_MAX_HOURS = 24 * 30;
+
+/** Guest tokens are 32 random bytes, base64url (43 chars). */
+export function isValidGuestToken(token: string | null | undefined): token is string {
+  return !!token && /^[A-Za-z0-9_-]{43}$/.test(token);
+}
+
+/** Trimmed label, 1–40 characters, or null. */
+export function normalizeGuestLabel(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const label = raw.replace(/\s+/g, ' ').trim();
+  return label.length >= 1 && label.length <= 40 ? label : null;
+}

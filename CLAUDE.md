@@ -14,6 +14,7 @@ firmware/   ESP32 + CC1101 (PlatformIO, Arduino framework)
 cd web && npm run dev        # local dev
 cd web && npm run build      # must pass before every commit (type-check + lint + prerender)
 cd firmware && pio run -t upload && pio device monitor
+node scripts/esp32-sim.mjs --pair <code> && node scripts/esp32-sim.mjs   # simulated device
 ```
 
 Next.js 16.5 with `cacheComponents: true` and `partialPrefetching: true` (see `web/next.config.ts`).
@@ -35,8 +36,22 @@ Read `web/node_modules/next/dist/docs/` before using a Next API — it differs f
 4. **Presence, not heartbeats.** Device online/offline is Supabase Realtime **Presence** on channel
    `gate-presence:<gateId>`. The device tracks itself with presence key `device`. Never write
    heartbeat rows to Postgres.
-5. **Secrets.** `SUPABASE_SERVICE_ROLE_KEY` and `gates.device_secret` never reach client components or
-   logs. The only exception: `/gates/new` shows `device_secret` once, right after creation.
+5. **Secrets.** `SUPABASE_SERVICE_ROLE_KEY`, device secrets, pairing codes and guest tokens never reach
+   logs, and are stored only as SHA-256 hashes (`gates.device_secret_hash`, `gates.pairing_code_hash`,
+   `guest_passes.token_hash`). The plaintext device secret exists only in the `/api/device/pair` response
+   and the device's NVS. A pairing code is shown once to the owner/admin who generated it; a guest link
+   once to its creator.
+6. **Zero-secret pairing.** `/gates/new` asks only for a name. Settings → "Pair ESP32 device" generates a
+   6-digit code (10 min, single use). The ESP32 portal POSTs it to `/api/device/pair`, which calls the
+   `device_pair` RPC (service role only, atomic swap, brute-force throttled via `device_pair_attempts`).
+   Pairing again replaces the hash, so the previous device stops working.
+7. **Activity without heartbeats.** `gates.last_seen_at` is written only by `device_boot_checkin` (once per
+   boot) and by a successful `device_claim_event`. Live online/offline stays on Presence.
+8. **Guest passes.** `guest_passes` (label, token hash, expires_at, revoked_at), managed by owner/admin.
+   `/guest/<token>` is public (not guarded by `proxy.ts`). Guest openings insert `gate_events` with
+   `triggered_by` NULL, `guest_pass_id` and `actor_label`, through the same 5 s debounce
+   (`insertOpenEvent` in `lib/gates.ts`). Guests can't use `postgres_changes` (RLS), so the guest button
+   polls `guestEventStatusAction`.
 
 ## Realtime channels
 
@@ -56,13 +71,17 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
 ## Database (Supabase, eu-central-1) — `web/supabase/schema.sql`
 
 - `profiles(id → auth.users, email, full_name, phone E.164 unique, created_at)`
-- `gates(id, name, owner_id, device_secret, created_at)`
+- `gates(id, name, owner_id, device_secret (legacy, NULL), device_secret_hash, pairing_code_hash, pairing_expires_at, last_seen_at, created_at)`
 - `gate_members(gate_id, user_id, role gate_role 'owner'|'admin'|'member', added_at)` PK (gate_id, user_id)
 - `gate_invites(id, gate_id, token, role, created_by, expires_at default now()+48h, created_at)`
-- `gate_events(id, gate_id, triggered_by, status event_status 'pending'|'executed'|'expired', created_at, executed_at)`
+- `gate_events(id, gate_id, triggered_by (NULL for guests), guest_pass_id, actor_label, status event_status 'pending'|'executed'|'expired', created_at, executed_at)`
+- `guest_passes(id, gate_id, created_by, label, token_hash unique, expires_at, revoked_at, created_at)` — RLS on, no policies
+- `device_pair_attempts(id, client, success, created_at)` — RLS on, no policies (pairing throttle)
 - Live on the remote DB (not in `schema.sql`): RLS policies, trigger `on_gate_created` (adds the
   creator as `owner` in `gate_members`), `supabase_realtime` publication on `gate_events`.
-- `migrations/001_device_rpc.sql` must be run once in the Supabase SQL editor (device RPC + broadcast trigger).
+- Migrations, run once each, in order, in the Supabase SQL editor: `001_device_rpc.sql` (claim RPC +
+  broadcast trigger), `002_pairing_and_guest_passes.sql` (hashed secrets, pairing, `device_boot_checkin`,
+  `last_seen_at`, guest passes). Run a migration **before** deploying web code that depends on it.
 
 ## Data access conventions (`web/`)
 
@@ -73,7 +92,10 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
   remote RLS policies for server-side reads/writes; RLS still guards everything the browser does.
 - `lib/supabase/client.ts` — browser client, only for Realtime (presence + `gate_events` changes).
   Needs an RLS SELECT policy on `gate_events` for members (assumed live).
-- Server actions: `app/actions/auth.ts`, `app/actions/gates.ts`. They return `{ ok, error }` objects
+- `lib/crypto.ts` (server-only): `sha256Hex` (matches Postgres `encode(sha256(convert_to(x,'UTF8')),'hex')`),
+  code/secret/token generators.
+- Server actions: `app/actions/auth.ts`, `app/actions/gates.ts`, `app/actions/guest.ts` (token-authenticated,
+  no session). Route handler: `app/api/device/pair/route.ts` (excluded from the proxy matcher). They return `{ ok, error }` objects
   with user-facing messages or `redirect()`.
 - Roles: only `owner`/`admin` manage members and invites. `owner` can never be removed or changed.
   Invites are reusable until they expire (48 h) and never downgrade an existing member.
@@ -81,9 +103,20 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
 
 ## Firmware (`firmware/`)
 
-- Credentials live in `firmware/include/secrets.h` (git-ignored); template is `secrets.example.h`.
-- Non-blocking loop: Wi-Fi reconnect with backoff, Realtime WSS (Phoenix vsn 1.0.0) with 25 s heartbeat,
-  joins both topics above, re-joins on reconnect.
+- No credentials compiled in. NVS namespace `mysmartgate` (`src/device_store.cpp`): `wifi_ssid`, `wifi_pass`,
+  `api_base_url` (default `https://my-smart-gate.vercel.app`), `gate_id`, `device_secret`, `supabase_url`,
+  `supabase_key` (the anon key; NVS keys max 15 chars).
+- Only the RF code is a build-time file: `include/rf_config.h` (git-ignored; template `rf_config.example.h`).
+  Pins/timing in `include/config.h` (GDO0 = GPIO 4, BOOT = GPIO 0).
+- Setup mode (`src/setup_portal.cpp`): no credentials in NVS, or no Wi-Fi within 20 s of boot → open AP
+  `MySmartGate-Setup`, DNS `*` → 192.168.4.1, form (Wi-Fi with scan list, 6-digit code, server URL) →
+  join Wi-Fi → `POST <server>/api/device/pair` → save NVS → reboot. A paired device can change only its
+  Wi-Fi (empty code). Idle portal on a provisioned device reboots after 5 min to retry Wi-Fi.
+- Holding BOOT 5 s at any time clears NVS and reboots into setup mode.
+- Normal mode: non-blocking loop, Wi-Fi backoff, `device_boot_checkin` once per boot, Realtime WSS (Phoenix
+  vsn 1.0.0) with 25 s heartbeat, joins both topics above, re-joins on reconnect.
 - Open flow: broadcast `open_request` → local freshness check (if NTP synced) → `device_claim_event` RPC
   → on `"executed"` pulse the CC1101 with the configured fixed code (RCSwitch over GDO0).
 - Rolling-code remotes cannot be replayed; this design assumes a fixed-code receiver.
+- `scripts/esp32-sim.mjs` mirrors the device protocol (`--pair <code>` → `.sim-nvs.json`, git-ignored;
+  no args → check-in, presence, claim + simulated RF log). Keep it in step with the firmware.

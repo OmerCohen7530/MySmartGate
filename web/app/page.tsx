@@ -1,14 +1,15 @@
 import { Suspense } from 'react';
 import Link from 'next/link';
-import { History, Plus, Settings } from 'lucide-react';
+import { Cpu, History, Plus, Settings, Ticket } from 'lucide-react';
 import { requireUser } from '@/lib/auth';
-import { getRecentEvents, listUserGates, type GateEventRow } from '@/lib/gates';
+import { getGateDeviceStatus, getRecentEvents, listUserGates, type GateDeviceStatus, type GateEventRow } from '@/lib/gates';
 import { canManage, cn, formatDateTime, type EventStatus } from '@/lib/utils';
 import { BrandMark, Card, iconButtonClass, PageLoading, primaryButtonClass, RoleBadge } from './_components/ui';
 import { OpenGateButton } from './_components/open-gate-button';
 import { PresenceBadge } from './_components/presence-badge';
 import { LiveEventsRefresher } from './_components/live-events-refresher';
 import { SignOutButton } from './_components/sign-out-button';
+import { GuestPassCreator } from './_components/guest-pass-creator';
 
 export default function HomePage({ searchParams }: PageProps<'/'>) {
   return (
@@ -35,11 +36,12 @@ async function Dashboard({ searchParams }: { searchParams: PageProps<'/'>['searc
 
   const wanted = typeof params.gate === 'string' ? params.gate : undefined;
   const gate = gates.find((g) => g.id === wanted) ?? gates[0];
-  const events = await getRecentEvents(gate.id, 10);
+  const [events, device] = await Promise.all([getRecentEvents(gate.id, 10), getGateDeviceStatus(gate.id)]);
+  const manager = canManage(gate.role);
 
   return (
     <>
-      <Header settingsHref={canManage(gate.role) ? `/gates/${gate.id}/settings` : undefined} />
+      <Header settingsHref={manager ? `/gates/${gate.id}/settings` : undefined} />
 
       {gates.length > 1 && (
         <nav aria-label="Choose gate" className="-mx-4 mb-4 flex gap-2 overflow-x-auto px-4 pb-1 [scrollbar-width:none]">
@@ -74,8 +76,9 @@ async function Dashboard({ searchParams }: { searchParams: PageProps<'/'>['searc
           <h1 className="truncate text-2xl font-bold" dir="auto">
             {gate.name}
           </h1>
-          <div className="mt-1">
+          <div className="mt-1 flex flex-wrap items-center gap-2">
             <RoleBadge role={gate.role} />
+            <DeviceActivity device={device} pairHref={manager ? `/gates/${gate.id}/settings` : undefined} />
           </div>
         </div>
         <PresenceBadge gateId={gate.id} />
@@ -84,6 +87,20 @@ async function Dashboard({ searchParams }: { searchParams: PageProps<'/'>['searc
       <div className="flex flex-1 items-center justify-center py-8">
         <OpenGateButton key={gate.id} gateId={gate.id} gateName={gate.name} />
       </div>
+
+      {manager && (
+        <details className="group mb-4 rounded-2xl border border-white/10 bg-white/[0.03]">
+          <summary className="flex min-h-12 cursor-pointer list-none items-center gap-2 px-5 text-sm font-semibold text-white/70 [&::-webkit-details-marker]:hidden">
+            <Ticket className="h-4 w-4 text-emerald-400" aria-hidden /> Share a guest pass
+            <span className="ms-auto text-white/30 transition group-open:rotate-45" aria-hidden>
+              +
+            </span>
+          </summary>
+          <div className="px-5 pb-5">
+            <GuestPassCreator gateId={gate.id} gateName={gate.name} />
+          </div>
+        </details>
+      )}
 
       <LiveEventsRefresher gateId={gate.id} />
       <AuditLog events={events} />
@@ -94,6 +111,22 @@ async function Dashboard({ searchParams }: { searchParams: PageProps<'/'>['searc
         </Link>
       )}
     </>
+  );
+}
+
+/** Zero-overhead activity: last boot check-in or last executed open, no heartbeat rows. */
+function DeviceActivity({ device, pairHref }: { device: GateDeviceStatus; pairHref?: string }) {
+  if (!device.paired && pairHref) {
+    return (
+      <Link href={pairHref} className="inline-flex items-center gap-1 text-xs font-medium text-amber-300 hover:text-amber-200">
+        <Cpu className="h-3.5 w-3.5" aria-hidden /> Not paired yet · Pair device
+      </Link>
+    );
+  }
+  return (
+    <span className={cn('text-xs', device.paired ? 'text-white/40' : 'text-amber-300/80')} title={device.lastSeenAt ?? undefined}>
+      {device.label}
+    </span>
   );
 }
 
@@ -154,6 +187,7 @@ function AuditLog({ events }: { events: GateEventRow[] }) {
               <div className="min-w-0">
                 <p className="truncate font-medium" dir="auto">
                   {e.triggered_by_name}
+                  {e.is_guest && <span className="ms-1.5 rounded border border-white/15 px-1 py-px text-[10px] font-semibold uppercase tracking-wide text-white/50">Guest</span>}
                 </p>
                 <p className="text-xs text-white/40 tabular-nums">{formatDateTime(e.created_at)}</p>
               </div>

@@ -7,6 +7,8 @@ import { createServerClient } from '@supabase/ssr';
  *  2. Sends signed-out visitors of private pages to /login (keeping ?invite=), and signed-in
  *     visitors of /login and /register to the app.
  * Pages re-check the session themselves; this only avoids rendering a page just to redirect.
+ * Public on purpose: /guest/<token> (guest passes, no account) and /api/* (the ESP32 pairing
+ * endpoint, which is excluded from the matcher so it never touches auth cookies).
  */
 export async function proxy(request: NextRequest) {
   let response = NextResponse.next({ request });
@@ -35,7 +37,8 @@ export async function proxy(request: NextRequest) {
   const { pathname, searchParams } = request.nextUrl;
   const isAuthPage = pathname === '/login' || pathname === '/register';
   const inviteMatch = /^\/invite\/([A-Za-z0-9_-]{16,128})$/.exec(pathname);
-  const isPrivate = pathname === '/' || pathname.startsWith('/gates');
+  // Allow-list of guarded paths; everything else (/guest/*, /invite/* handled above) stays public.
+  const isPrivate = pathname === '/' || pathname === '/gates' || pathname.startsWith('/gates/');
 
   const redirectTo = (path: string) => {
     const res = NextResponse.redirect(new URL(path, request.url));
@@ -56,7 +59,7 @@ export async function proxy(request: NextRequest) {
 
 export const config = {
   matcher: [
-    // Everything except static assets, the PWA files and the auth callback.
-    '/((?!_next/static|_next/image|favicon.ico|manifest.json|icons/|auth/callback|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)',
+    // Everything except static assets, the PWA files, the auth callback and API routes.
+    '/((?!_next/static|_next/image|favicon.ico|manifest.json|icons/|auth/callback|api/|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)',
   ],
 };

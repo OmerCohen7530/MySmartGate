@@ -2,12 +2,13 @@ import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
-import { ArrowLeft, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, ShieldCheck, Ticket } from 'lucide-react';
 import { requireUser } from '@/lib/auth';
-import { getGateMembers, getGateName, getMembershipRole } from '@/lib/gates';
-import { canManage, formatPhoneForDisplay, isUuid } from '@/lib/utils';
+import { getGateDeviceStatus, getGateMembers, getGateName, getMembershipRole, listActiveGuestPasses } from '@/lib/gates';
+import { canManage, formatDateTime, formatPhoneForDisplay, isUuid } from '@/lib/utils';
 import { Card, iconButtonClass, PageLoading, RoleBadge } from '@/app/_components/ui';
-import { AddMemberForm, InviteLinkGenerator, RemoveMemberButton } from './settings-client';
+import { GuestPassCreator } from '@/app/_components/guest-pass-creator';
+import { AddMemberForm, InviteLinkGenerator, PairDeviceCard, RemoveMemberButton, RevokeGuestPassButton } from './settings-client';
 
 export const metadata: Metadata = { title: 'Gate settings · MySmartGate' };
 
@@ -55,7 +56,11 @@ async function Settings({ params }: { params: PageProps<'/gates/[id]/settings'>[
     );
   }
 
-  const members = await getGateMembers(gateId);
+  const [members, device, passes] = await Promise.all([
+    getGateMembers(gateId),
+    getGateDeviceStatus(gateId),
+    listActiveGuestPasses(gateId),
+  ]);
 
   return (
     <div className="space-y-5">
@@ -89,16 +94,37 @@ async function Settings({ params }: { params: PageProps<'/gates/[id]/settings'>[
       <InviteLinkGenerator gateId={gateId} gateName={gateName} />
       <AddMemberForm gateId={gateId} />
 
-      <Card>
-        <h2 className="mb-2 text-sm font-semibold text-white/70">Device</h2>
-        <p className="text-xs text-white/40">GATE_ID</p>
-        <code className="block break-all font-mono text-sm text-white/80" dir="ltr">
-          {gateId}
-        </code>
-        <p className="mt-2 text-xs text-white/40">
-          The device secret was shown once when the gate was created and cannot be displayed again.
-        </p>
-      </Card>
+      <section id="guest-passes">
+        <Card className="space-y-4">
+          <h2 className="flex items-center gap-2 font-semibold">
+            <Ticket className="h-5 w-5 text-emerald-400" aria-hidden /> Guest passes
+          </h2>
+          <p className="text-sm text-white/50">A link that opens the gate for a limited time. No app or sign-up needed.</p>
+          <GuestPassCreator gateId={gateId} gateName={gateName} />
+          {passes.length > 0 && (
+            <ul className="divide-y divide-white/5 border-t border-white/10 pt-1">
+              {passes.map((p) => (
+                <li key={p.id} className="flex items-center gap-3 py-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-medium" dir="auto">
+                      {p.label}
+                    </p>
+                    <p className="text-xs text-white/40 tabular-nums">Until {formatDateTime(p.expires_at)}</p>
+                  </div>
+                  <RevokeGuestPassButton gateId={gateId} passId={p.id} label={p.label} />
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+      </section>
+
+      <PairDeviceCard
+        gateId={gateId}
+        paired={device.paired}
+        statusLabel={device.label}
+        pendingExpiresAt={device.pairingExpiresAt}
+      />
     </div>
   );
 }

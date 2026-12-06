@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import { CircleCheck, DoorOpen, TriangleAlert } from 'lucide-react';
 import { triggerOpenGateAction } from '@/app/actions/gates';
+import { guestEventStatusAction, guestOpenGateAction } from '@/app/actions/guest';
 import { createClient } from '@/lib/supabase/client';
 import { cn } from '@/lib/utils';
 
@@ -18,13 +19,18 @@ type Phase =
 const CONFIRM_TIMEOUT_MS = 10_000;
 const OPENED_RESET_MS = 3_000;
 const TIMEOUT_MESSAGE = 'Device did not confirm in time — check gate power/Wi-Fi';
+const GUEST_POLL_MS = 1_000;
 
 /**
  * The big OPEN button. Flow:
  *   tap → triggerOpenGateAction (server: 5 s debounce + insert pending event) → subscribe to
  *   postgres_changes on gate_events id=eq.<eventId> → "Opened!" when status becomes 'executed'.
+ *
+ * With `guestToken` (the /guest/<token> page) the open goes through guestOpenGateAction, and the
+ * confirmation is polled through guestEventStatusAction: an anonymous visitor cannot subscribe to
+ * gate_events, which RLS keeps to gate members.
  */
-export function OpenGateButton({ gateId, gateName }: { gateId: string; gateName: string }) {
+export function OpenGateButton({ gateId, gateName, guestToken }: { gateId: string; gateName: string; guestToken?: string }) {
   const router = useRouter();
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null);
@@ -49,9 +55,9 @@ export function OpenGateButton({ gateId, gateName }: { gateId: string; gateName:
     cleanup();
     setPhase({ kind: 'opened' });
     if (typeof navigator !== 'undefined' && 'vibrate' in navigator) navigator.vibrate?.([40, 60, 40]);
-    router.refresh(); // audit log
+    if (!guestToken) router.refresh(); // audit log
     later(() => setPhase({ kind: 'idle' }), OPENED_RESET_MS);
-  }, [cleanup, later, router]);
+  }, [cleanup, later, router, guestToken]);
 
   const handleOpen = async () => {
     if (phase.kind === 'sending') return;
@@ -61,7 +67,7 @@ export function OpenGateButton({ gateId, gateName }: { gateId: string; gateName:
 
     let res: Awaited<ReturnType<typeof triggerOpenGateAction>>;
     try {
-      res = await triggerOpenGateAction(gateId);
+      res = guestToken ? await guestOpenGateAction(guestToken) : await triggerOpenGateAction(gateId);
     } catch {
       res = { ok: false, error: 'No connection. Check your internet and try again.' };
     }
@@ -72,13 +78,29 @@ export function OpenGateButton({ gateId, gateName }: { gateId: string; gateName:
     }
 
     const eventId = res.eventId;
-    const supabase = (supabaseRef.current ??= createClient());
     let done = false;
     const finish = () => {
       if (done) return;
       done = true;
       onExecuted();
     };
+
+    if (guestToken) {
+      const deadline = Date.now() + CONFIRM_TIMEOUT_MS + 20_000;
+      const poll = async () => {
+        if (done) return;
+        const st = await guestEventStatusAction(guestToken, eventId).catch(() => null);
+        if (st?.ok && st.status === 'executed') return finish();
+        if (Date.now() < deadline && !(st?.ok && st.status === 'expired')) later(poll, GUEST_POLL_MS);
+      };
+      later(poll, GUEST_POLL_MS);
+      later(() => {
+        if (!done) setPhase({ kind: 'timeout' });
+      }, CONFIRM_TIMEOUT_MS);
+      return;
+    }
+
+    const supabase = (supabaseRef.current ??= createClient());
 
     const channel = supabase
       .channel(`gate-event:${eventId}`)

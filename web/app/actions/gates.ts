@@ -1,18 +1,23 @@
 'use server';
 
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { revalidatePath } from 'next/cache';
+import { redirect } from 'next/navigation';
 import { createClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { getSessionUser } from '@/lib/auth';
-import { getMembershipRole, redeemInvite } from '@/lib/gates';
+import { getMembershipRole, insertOpenEvent, redeemInvite } from '@/lib/gates';
+import { generateGuestToken, generatePairingCode, sha256Hex } from '@/lib/crypto';
 import {
   canManage,
-  DEBOUNCE_SECONDS,
+  GUEST_PASS_MAX_HOURS,
+  GUEST_PASS_PRESETS,
   INVITE_TTL_HOURS,
   isUuid,
   isValidInviteToken,
+  normalizeGuestLabel,
   normalizePhone,
+  PAIRING_TTL_MINUTES,
   PhoneFormatError,
   type GateRole,
 } from '@/lib/utils';
@@ -33,24 +38,20 @@ const isAssignableRole = (r: unknown): r is Exclude<GateRole, 'owner'> => r === 
 // Gates
 // ---------------------------------------------------------------------------------------------
 
-export async function createGateAction(
-  name: string,
-): Promise<ActionResult<{ gateId: string; deviceSecret: string }>> {
+export async function createGateAction(name: string): Promise<ActionResult> {
   const user = await getSessionUser();
   if (!user) return NOT_SIGNED_IN;
 
   const gateName = (name ?? '').trim();
   if (gateName.length < 2 || gateName.length > 60) return fail('Gate name must be 2–60 characters.');
 
-  // Generated here so the id/secret are known without a RETURNING (which RLS SELECT could block).
+  // Generated here so the id is known without a RETURNING (which RLS SELECT could block).
+  // No device secret: the ESP32 gets one by pairing with a 6-digit code from the gate settings.
   const gateId = randomUUID();
-  const deviceSecret = randomBytes(24).toString('hex');
 
   // Inserted as the user so the `on_gate_created` trigger and RLS see auth.uid().
   const supabase = await createClient();
-  const { error } = await supabase
-    .from('gates')
-    .insert({ id: gateId, name: gateName, owner_id: user.id, device_secret: deviceSecret });
+  const { error } = await supabase.from('gates').insert({ id: gateId, name: gateName, owner_id: user.id });
   if (error) return fail('Could not create the gate. Please try again.');
 
   // Belt and braces: make sure the creator is the owner even if the trigger did not run.
@@ -63,7 +64,7 @@ export async function createGateAction(
   }
 
   revalidatePath('/');
-  return { ok: true, gateId, deviceSecret };
+  redirect(`/?gate=${gateId}`);
 }
 
 export async function triggerOpenGateAction(gateId: string): Promise<ActionResult<{ eventId: string }>> {
@@ -74,29 +75,7 @@ export async function triggerOpenGateAction(gateId: string): Promise<ActionResul
   const role = await getMembershipRole(gateId, user.id);
   if (!role) return fail('You do not have access to this gate.');
 
-  const admin = createAdminClient();
-
-  // 5-second debounce across all members: one RF pulse per window, whoever tapped.
-  const since = new Date(Date.now() - DEBOUNCE_SECONDS * 1000).toISOString();
-  const { data: recent, error: recentError } = await admin
-    .from('gate_events')
-    .select('id')
-    .eq('gate_id', gateId)
-    .gte('created_at', since)
-    .limit(1);
-  if (recentError) return fail('Could not reach the server. Please try again.');
-  if (recent && recent.length > 0) {
-    return fail(`The gate was just triggered. Wait ${DEBOUNCE_SECONDS} seconds before trying again.`);
-  }
-
-  const { data: event, error } = await admin
-    .from('gate_events')
-    .insert({ gate_id: gateId, triggered_by: user.id, status: 'pending' })
-    .select('id')
-    .single();
-  if (error || !event) return fail('Could not send the open command. Please try again.');
-
-  return { ok: true, eventId: event.id as string };
+  return insertOpenEvent(gateId, { userId: user.id });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -203,4 +182,113 @@ export async function acceptInviteAction(token: string): Promise<ActionResult<{ 
 
   revalidatePath('/');
   return { ok: true, gateId: res.gateId };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Device pairing
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * A fresh 6-digit pairing code for this gate, valid for 10 minutes and once. Only its SHA-256 is
+ * stored; the code is returned to the owner/admin to type into the ESP32 setup portal.
+ * Pairing a new device replaces the old device's secret, so the old device stops working.
+ */
+export async function generatePairingCodeAction(
+  gateId: string,
+): Promise<ActionResult<{ code: string; expiresAt: string }>> {
+  const auth = await requireManager(gateId);
+  if (auth.error) return auth.error;
+
+  const admin = createAdminClient();
+  // Free codes that ran out, so they do not collide with new ones.
+  await admin
+    .from('gates')
+    .update({ pairing_code_hash: null, pairing_expires_at: null })
+    .lt('pairing_expires_at', new Date().toISOString());
+
+  const expiresAt = new Date(Date.now() + PAIRING_TTL_MINUTES * 60_000).toISOString();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const code = generatePairingCode();
+    const { error } = await admin
+      .from('gates')
+      .update({ pairing_code_hash: sha256Hex(code), pairing_expires_at: expiresAt })
+      .eq('id', gateId);
+    if (!error) return { ok: true, code, expiresAt };
+    if (error.code !== '23505') break; // anything but "another gate holds this code right now"
+  }
+  return fail('Could not create a pairing code. Please try again.');
+}
+
+export async function cancelPairingCodeAction(gateId: string): Promise<ActionResult> {
+  const auth = await requireManager(gateId);
+  if (auth.error) return auth.error;
+  const admin = createAdminClient();
+  const { error } = await admin.from('gates').update({ pairing_code_hash: null, pairing_expires_at: null }).eq('id', gateId);
+  if (error) return fail('Could not cancel the code. Please try again.');
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Guest passes
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Create a guest pass. `duration` is a preset id ("1h", "4h", "24h", "7d") or an ISO date-time
+ * for a custom expiry (at most 30 days ahead). Returns the raw token once; only its hash is stored.
+ */
+export async function createGuestPassAction(
+  gateId: string,
+  rawLabel: string,
+  duration: string,
+): Promise<ActionResult<{ token: string; expiresAt: string; label: string }>> {
+  const auth = await requireManager(gateId);
+  if (auth.error) return auth.error;
+
+  const label = normalizeGuestLabel(rawLabel);
+  if (!label) return fail('Give the pass a short label (1–40 characters), e.g. "Courier".');
+
+  const now = Date.now();
+  const preset = GUEST_PASS_PRESETS.find((p) => p.id === duration);
+  let expiresMs: number;
+  if (preset) {
+    expiresMs = now + preset.hours * 3600_000;
+  } else {
+    expiresMs = new Date(duration).getTime();
+    if (!Number.isFinite(expiresMs)) return fail('Choose how long the pass is valid.');
+    if (expiresMs <= now + 60_000) return fail('The expiry must be in the future.');
+    if (expiresMs > now + GUEST_PASS_MAX_HOURS * 3600_000) return fail('A guest pass can last at most 30 days.');
+  }
+  const expiresAt = new Date(expiresMs).toISOString();
+
+  const token = generateGuestToken();
+  const admin = createAdminClient();
+  const { error } = await admin.from('guest_passes').insert({
+    gate_id: gateId,
+    created_by: auth.user.id,
+    label,
+    token_hash: sha256Hex(token),
+    expires_at: expiresAt,
+  });
+  if (error) return fail('Could not create the guest pass. Please try again.');
+
+  revalidatePath(`/gates/${gateId}/settings`);
+  return { ok: true, token, expiresAt, label };
+}
+
+export async function revokeGuestPassAction(gateId: string, passId: string): Promise<ActionResult> {
+  const auth = await requireManager(gateId);
+  if (auth.error) return auth.error;
+  if (!isUuid(passId)) return fail('Unknown guest pass.');
+
+  const admin = createAdminClient();
+  const { error } = await admin
+    .from('guest_passes')
+    .update({ revoked_at: new Date().toISOString() })
+    .eq('id', passId)
+    .eq('gate_id', gateId)
+    .is('revoked_at', null);
+  if (error) return fail('Could not revoke the pass. Please try again.');
+
+  revalidatePath(`/gates/${gateId}/settings`);
+  return { ok: true };
 }

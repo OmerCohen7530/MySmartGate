@@ -33,9 +33,12 @@ From the phone, a user taps **OPEN GATE**. The request goes through the backend,
 - **Real-time, event-driven control.** No polling. Commands and confirmations flow over Supabase Realtime (Phoenix WebSockets), and the UI reflects the device's actual acknowledgement rather than an optimistic guess.
 - **Live online/offline status at no database cost.** Device liveness uses in-memory Realtime **Presence** instead of heartbeat rows, so it adds no writes or storage to Postgres.
 - **Secure by design.** The device can only *claim* a fresh, pending event through a `SECURITY DEFINER` RPC that verifies its secret. A forged message cannot open the gate. Service-role keys and device secrets never reach the browser.
+- **Zero-secret device pairing.** No credentials are compiled into the firmware. The ESP32 opens a `MySmartGate-Setup` Wi-Fi with a captive portal; the owner enters home Wi-Fi and a **6-digit, 10-minute, single-use code** from the app, and the device receives its credentials and keeps them in NVS.
 - **Multi-user access control.** Owner / admin / member roles, add members by phone number, and shareable 48-hour **magic invite links** (one-tap WhatsApp share) that redeem automatically after sign-up.
+- **Time-window guest passes.** A labelled link ("Courier", "Technician") that opens the gate for 1 h – 7 days or until a custom time, **without an account**, revocable at any moment and shown in the audit log.
 - **Installable mobile PWA.** Dark, high-contrast, one-handed UI with large touch targets, designed to be used from a car. It handles right-to-left (Hebrew) user content.
-- **Audit log.** The last 10 openings per gate (who, when, outcome), updated live when another member opens the gate.
+- **Audit log.** The last 10 openings per gate (who or which guest pass, when, outcome), updated live, plus a zero-overhead "last active" stamp written only on boot and on executed opens.
+- **Hardware simulator.** `scripts/esp32-sim.mjs` pairs and behaves exactly like the device, for end-to-end testing without hardware.
 
 ---
 
@@ -48,10 +51,10 @@ What this project demonstrates, end to end, from the database to the radio:
 | **System design & architecture** | Event-driven architecture across three tiers (mobile PWA, serverless backend, embedded device), with documented trade-offs ([design decisions](#key-design-decisions)) |
 | **Distributed systems** | At-most-once command execution: server-side debounce, atomic claim in Postgres, stale-command rejection on a single clock (the database's), reconnect and re-join handling |
 | **Real-time systems** | WebSockets (Phoenix protocol, implemented by hand on the ESP32), pub/sub Broadcast, Presence, Change Data Capture to the UI |
-| **Security engineering** | Least privilege (the device holds only the public key + its own gate's secret), `SECURITY DEFINER` RPC, Row-Level Security, RBAC (owner / admin / member), input validation, one-time secret display, no secrets in git |
+| **Security engineering** | Least privilege (the device holds only the public key + its own gate's secret), hashed device secrets and guest tokens (SHA-256, never stored in plaintext), single-use pairing codes with brute-force throttling, `SECURITY DEFINER` RPC, Row-Level Security, RBAC, no secrets in git |
 | **Full-stack web** | Next.js 16 App Router, React 19 Server Components & Server Actions, Partial Prerendering, TypeScript, Tailwind CSS, installable PWA |
 | **Backend & data** | PostgreSQL schema design, PL/pgSQL triggers & functions, Supabase Auth with email confirmation |
-| **Embedded systems** | C++ on ESP32: non-blocking event loop, Wi-Fi reconnect with exponential backoff, NTP, TLS, sub-GHz RF (CC1101, OOK) |
+| **Embedded systems** | C++ on ESP32: captive-portal provisioning (SoftAP + DNS hijack), NVS credential storage, factory reset, non-blocking event loop, Wi-Fi reconnect with exponential backoff, NTP, TLS, sub-GHz RF (CC1101, OOK) |
 | **Quality & DevOps** | Unit tests (Node test runner), GitHub Actions CI building both the web app and the firmware on every push |
 | **AI-assisted engineering** | Built with an AI coding agent working against written specs and project memory ([details](#ai-assisted-development)) |
 
@@ -127,6 +130,25 @@ Realtime Presence is held in memory on the WebSocket server:
 </details>
 
 <details>
+<summary><b>Pairing with a 6-digit code instead of copying secrets</b></summary>
+
+The device secret is created at pairing time, sent once to the device over HTTPS, and stored in the database only as a SHA-256 hash. Nobody ever copies or sees it.
+
+- The owner generates a code in the app. Only its hash is stored, with a 10-minute expiry.
+- `POST /api/device/pair` swaps the code for a fresh secret in one atomic `UPDATE … WHERE pairing_code_hash = … AND pairing_expires_at > now()`, so a code works exactly once.
+- Wrong codes are throttled per client and globally inside the database function, so the 10⁶ code space cannot be brute-forced within a code's lifetime.
+- Pairing a replacement device overwrites the hash, so the old device is cut off immediately.
+</details>
+
+<details>
+<summary><b>Guest passes without accounts</b></summary>
+
+A guest link carries a 256-bit random token. The database stores only its SHA-256 hash. Every open request re-validates the pass on the server (not revoked, not expired) and goes through the same debounce and device claim as a member's.
+
+Guests are anonymous, so they cannot subscribe to `gate_events` under RLS. The guest button polls a server action scoped to its own event instead.
+</details>
+
+<details>
 <summary><b>Server-side authorization, independent of RLS</b></summary>
 
 Server Actions are public HTTP endpoints, so every action re-checks the caller's role (`owner` / `admin` / `member`) in code before any privileged read or write. RLS remains the guard for everything the browser touches directly (Realtime subscriptions).
@@ -141,10 +163,12 @@ Server Actions are public HTTP endpoints, so every action re-checks the caller's
 | **Authentication** | Email + password via Supabase Auth, an email-confirmation callback, and the session refreshed in Next.js `proxy.ts`. |
 | **Identity** | Phone numbers normalized to **E.164** (`050-1234567` → `+972501234567`) and unique per account. |
 | **Dashboard** | Gate selector for users with several gates, live Online/Offline badge, a large animated OPEN button with haptic feedback, and the audit log. |
-| **Gate onboarding** | Create a gate and get the `GATE_ID` + `DEVICE_SECRET` **shown once**, with a ready-to-paste `secrets.h` snippet. |
+| **Gate onboarding** | Create a gate with just a name, then pair (or replace) the ESP32 from the settings with a 6-digit code and a live countdown. No secrets to copy. |
+| **Guest passes** | Label + duration (1 h, 4 h, 24 h, 7 days or a custom date-time), copy / WhatsApp share, list of active passes with **Revoke**, and a public `/guest/<token>` page with the OPEN button. |
+| **Device activity** | "Last active 5m ago" / "Not paired yet" on the dashboard, from `gates.last_seen_at` (written on boot and on executed opens only). |
 | **Member management** | Add by phone, change roles, remove members. The owner can never be removed or downgraded. |
 | **Invites** | 48-hour links with a chosen role, copy / WhatsApp share, automatic redemption after login or sign-up. Redeeming never lowers an existing member's role. |
-| **Firmware** | Non-blocking loop, Wi-Fi reconnect with exponential backoff, Phoenix heartbeats with dead-connection detection, automatic channel re-join, NTP time sync, optional TLS certificate pinning. |
+| **Firmware** | Captive-portal setup with Wi-Fi scan, credentials in NVS, hold BOOT 5 s to factory-reset, non-blocking loop, Wi-Fi reconnect with exponential backoff, Phoenix heartbeats with dead-connection detection, automatic channel re-join, NTP time sync, optional TLS certificate pinning. |
 
 ---
 
@@ -167,6 +191,8 @@ erDiagram
     gates    ||--o{ gate_members : "has"
     gates    ||--o{ gate_invites : "has"
     gates    ||--o{ gate_events  : "logs"
+    gates    ||--o{ guest_passes : "has"
+    guest_passes |o--o{ gate_events : "opens"
     profiles ||--o{ gate_events  : "triggers"
 
     profiles {
@@ -179,7 +205,9 @@ erDiagram
         uuid id PK
         text name
         uuid owner_id FK
-        text device_secret
+        text device_secret_hash "SHA-256"
+        text pairing_code_hash "10 min, single use"
+        timestamptz last_seen_at
     }
     gate_members {
         uuid gate_id PK
@@ -195,8 +223,18 @@ erDiagram
     gate_events {
         uuid id PK
         uuid gate_id FK
-        uuid triggered_by FK
+        uuid triggered_by FK "null for guests"
+        uuid guest_pass_id FK
+        text actor_label
         enum status "pending, executed, expired"
+    }
+    guest_passes {
+        uuid id PK
+        uuid gate_id FK
+        text label
+        text token_hash "SHA-256"
+        timestamptz expires_at
+        timestamptz revoked_at
     }
 ```
 
@@ -210,18 +248,23 @@ The full schema is in [`web/supabase/schema.sql`](web/supabase/schema.sql), and 
 MySmartGate/
 ├── web/                         Next.js PWA + backend
 │   ├── app/
-│   │   ├── actions/             Server Actions (auth.ts, gates.ts)
+│   │   ├── actions/             Server Actions (auth.ts, gates.ts, guest.ts)
+│   │   ├── api/device/pair/     Pairing endpoint called by the ESP32
 │   │   ├── (auth)/              /login, /register
 │   │   ├── gates/               /gates/new, /gates/[id]/settings
 │   │   ├── invite/[token]/      Magic invite redemption
+│   │   ├── guest/[token]/       Public guest-pass page
 │   │   ├── auth/callback/       Email-confirmation handler
 │   │   └── _components/         OPEN button, presence badge, UI kit
 │   ├── lib/                     Supabase clients, data access, utilities
 │   ├── proxy.ts                 Session refresh + route protection
 │   └── supabase/                Schema and migrations
 ├── firmware/                    ESP32 + CC1101
-│   ├── src/main.cpp             Wi-Fi, Realtime client, RPC claim, RF
-│   └── include/                 config.h (wiring), secrets.example.h
+│   ├── src/main.cpp             Wi-Fi, Realtime client, boot check-in, RPC claim, RF
+│   ├── src/setup_portal.cpp     SoftAP + captive portal + pairing
+│   ├── src/device_store.cpp     Credentials in NVS
+│   └── include/                 config.h (wiring), rf_config.example.h
+├── scripts/esp32-sim.mjs        Hardware simulator (pairs + opens like the real device)
 ├── .github/workflows/ci.yml     CI: web (type-check, lint, test, build) + firmware build
 ├── MySmartGate.code-workspace   VS Code multi-root workspace (web + firmware)
 └── CLAUDE.md                    Project memory for the AI coding agent
@@ -242,6 +285,7 @@ MySmartGate/
 In the Supabase SQL Editor, run:
 1. [`web/supabase/schema.sql`](web/supabase/schema.sql), then add your RLS policies.
 2. [`web/supabase/migrations/001_device_rpc.sql`](web/supabase/migrations/001_device_rpc.sql) for the device trigger and RPC.
+3. [`web/supabase/migrations/002_pairing_and_guest_passes.sql`](web/supabase/migrations/002_pairing_and_guest_passes.sql) for pairing, device activity and guest passes.
 
 Then:
 - Enable Realtime on `gate_events`.
@@ -271,18 +315,29 @@ npm run build    # production build (type-check + prerender)
 
 ### 3. Firmware
 
-1. Sign in to the web app, open **New gate** and copy the one-time `GATE_ID` and `DEVICE_SECRET`.
-2. Create your secrets file:
+1. Set your remote's RF code (git-ignored):
    ```bash
-   cp firmware/include/secrets.example.h firmware/include/secrets.h
+   cp firmware/include/rf_config.example.h firmware/include/rf_config.h
    ```
-   Fill in Wi-Fi, the Supabase host, the anon key, the gate credentials and your remote's RF code. `secrets.h` is git-ignored.
-3. Wire the CC1101 as documented in [`firmware/include/config.h`](firmware/include/config.h) (3.3 V only).
-4. Build and flash:
+2. Wire the CC1101 as documented in [`firmware/include/config.h`](firmware/include/config.h) (3.3 V only).
+3. Build and flash:
    ```bash
    cd firmware
    pio run -t upload && pio device monitor
    ```
+4. In the app: **Gate settings → Pair ESP32 device → Generate 6-digit pairing code**.
+5. On your phone, join the `MySmartGate-Setup` Wi-Fi. In the page that opens, enter your Wi-Fi, the code and the server URL. The device pairs, saves everything in NVS and reboots online.
+
+Hold **BOOT** for 5 seconds at any time to wipe the device and start setup again.
+
+### 4. No hardware? Use the simulator
+
+```bash
+node scripts/esp32-sim.mjs --pair 123-456   # code from the app; saves .sim-nvs.json (git-ignored)
+node scripts/esp32-sim.mjs                  # online: check-in, presence, claims every open request
+```
+
+Add `--url http://localhost:3000` to pair against a local dev server.
 
 > **Note:** the firmware replays a **fixed-code** remote. Rolling-code (e.g. KeeLoq) receivers cannot be controlled by signal replay.
 
@@ -290,10 +345,10 @@ npm run build    # production build (type-check + prerender)
 
 ## Testing & CI
 
-- **Unit tests** (`web/lib/utils.test.mts`) cover phone normalization to E.164, input validators (UUIDs, invite tokens), role checks and time formatting. They run on Node's built-in test runner with no extra dependencies.
+- **Unit tests** (`web/lib/utils.test.mts`) cover phone normalization to E.164, input validators (UUIDs, invite and guest tokens, pairing codes), role checks and time formatting. They run on Node's built-in test runner with no extra dependencies.
 - **GitHub Actions** ([`ci.yml`](.github/workflows/ci.yml)) runs on every push and pull request:
   - **web:** type-check → lint → unit tests → production build
-  - **firmware:** a full PlatformIO build for the ESP32, using the credentials template
+  - **firmware:** a full PlatformIO build for the ESP32, using the RF code template
 
 ---
 
@@ -311,7 +366,9 @@ This project was built using an **agentic, AI-assisted workflow** with Claude Co
 ## Security
 
 - `SUPABASE_SERVICE_ROLE_KEY` is used only in server code (`import 'server-only'`) and is never sent to the browser.
-- `device_secret` is generated server-side, shown once at creation, and never selected again by the app.
+- Device secrets are created at pairing and delivered only to the device. The database keeps a SHA-256 hash, and no one ever sees the plaintext.
+- Pairing codes are 6 digits, single-use, valid for 10 minutes, stored as hashes, and throttled against brute force.
+- Guest tokens are 256-bit random values stored as hashes. Passes can be revoked instantly, and guest pages send `no-referrer` and `noindex`.
 - The device holds only the public anon key plus its own gate's secret, so it cannot read any table.
 - Every Server Action validates input (UUIDs, tokens, E.164 phones) and the caller's role before acting.
 - Commands are debounced on the server (5 s), rejected if stale (15 s, by the database clock), and claimed atomically, so a command executes **at most once**.
@@ -322,7 +379,8 @@ This project was built using an **agentic, AI-assisted workflow** with Claude Co
 
 - [ ] Web Push notifications when a gate is opened
 - [ ] OTA firmware updates
-- [ ] Scheduled / time-limited access for guests
+- [ ] Recurring guest schedules (e.g. weekdays 8:00–10:00)
+- [ ] Verified TLS (certificate bundle) on the device by default
 - [ ] Optional dry-contact relay output for wired gate controllers
 
 ---
