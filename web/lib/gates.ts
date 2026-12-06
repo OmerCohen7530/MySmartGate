@@ -17,7 +17,8 @@ import {
  * returned from here.
  */
 
-export type UserGate = { id: string; name: string; role: GateRole; simulated: boolean };
+/** `name` is what this user sees: their own nickname if set, else the gate's global name. */
+export type UserGate = { id: string; name: string; globalName: string; customName: string | null; role: GateRole; simulated: boolean };
 
 export type GateEventRow = {
   id: string;
@@ -59,25 +60,43 @@ export async function listUserGates(userId: string): Promise<UserGate[]> {
   const admin = createAdminClient();
   const { data, error } = await admin
     .from('gate_members')
-    .select('role, gates(id, name, is_simulated)')
+    .select('role, custom_name, gates(id, name, is_simulated)')
     .eq('user_id', userId);
   if (error) throw new Error(`gate list failed: ${error.message}`);
 
   type G = { id: string; name: string; is_simulated: boolean | null };
-  type Row = { role: GateRole; gates: G | G[] | null };
+  type Row = { role: GateRole; custom_name: string | null; gates: G | G[] | null };
   return ((data ?? []) as Row[])
     .map((r) => {
       const g = Array.isArray(r.gates) ? r.gates[0] : r.gates;
-      return g ? { id: g.id, name: g.name, role: r.role, simulated: !!g.is_simulated } : null;
+      return g
+        ? {
+            id: g.id,
+            name: r.custom_name || g.name,
+            globalName: g.name,
+            customName: r.custom_name ?? null,
+            role: r.role,
+            simulated: !!g.is_simulated,
+          }
+        : null;
     })
     .filter((g): g is UserGate => g !== null)
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export async function getGateName(gateId: string): Promise<string | null> {
+/** Global name + this user's nickname for one gate (caller has checked membership). */
+export async function getGateNames(
+  gateId: string,
+  userId: string,
+): Promise<{ globalName: string; customName: string | null; displayName: string } | null> {
   const admin = createAdminClient();
-  const { data } = await admin.from('gates').select('name').eq('id', gateId).maybeSingle();
-  return data?.name ?? null;
+  const [{ data: gate }, { data: member }] = await Promise.all([
+    admin.from('gates').select('name').eq('id', gateId).maybeSingle(),
+    admin.from('gate_members').select('custom_name').eq('gate_id', gateId).eq('user_id', userId).maybeSingle(),
+  ]);
+  if (!gate) return null;
+  const customName = (member?.custom_name as string | null) ?? null;
+  return { globalName: gate.name as string, customName, displayName: customName || (gate.name as string) };
 }
 
 type ProfileEmbed = { full_name: string; phone?: string; email?: string };

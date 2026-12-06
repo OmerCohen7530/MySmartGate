@@ -38,12 +38,15 @@ export function OpenGateButton({
   gateName,
   guestToken,
   compact = false,
+  offline = false,
 }: {
   gateId: string;
   gateName: string;
   guestToken?: string;
   /** Smaller button, e.g. "Test Open Gate" after learning a remote. */
   compact?: boolean;
+  /** Presence says the controller is offline: still tappable (it may be reconnecting), but muted. */
+  offline?: boolean;
 }) {
   const router = useRouter();
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
@@ -168,7 +171,8 @@ export function OpenGateButton({
             'font-extrabold tracking-wide shadow-2xl transition-all duration-300 active:scale-95',
             compact ? 'h-36 w-36 gap-1.5 text-base' : 'h-60 w-60 gap-3 text-2xl',
             'focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-emerald-300/50',
-            phase.kind === 'idle' && 'border-emerald-300/40 bg-gradient-to-b from-emerald-400 to-emerald-600 text-black shadow-emerald-500/30',
+            phase.kind === 'idle' && !offline && 'border-emerald-300/40 bg-gradient-to-b from-emerald-400 to-emerald-600 text-black shadow-emerald-500/30',
+            phase.kind === 'idle' && offline && 'border-amber-300/25 bg-gradient-to-b from-zinc-600 to-zinc-800 text-amber-100 shadow-black/40',
             sending && 'cursor-wait border-emerald-300/30 bg-emerald-900/60 text-emerald-200',
             opened && 'scale-105 border-emerald-200 bg-emerald-300 text-black shadow-emerald-300/50',
             warn && 'border-amber-300/40 bg-gradient-to-b from-amber-400 to-amber-600 text-black shadow-amber-500/20',
@@ -192,10 +196,10 @@ export function OpenGateButton({
         aria-live="assertive"
         className={cn(
           'min-h-12 max-w-xs text-center text-sm',
-          warn ? 'text-amber-300' : opened ? 'text-emerald-300' : 'text-white/50',
+          warn || (phase.kind === 'idle' && offline) ? 'text-amber-300' : opened ? 'text-emerald-300' : 'text-white/50',
         )}
       >
-        {phase.kind === 'idle' && 'Tap to open. The gate closes by itself.'}
+        {phase.kind === 'idle' && (offline ? 'Controller offline — tap to try anyway' : 'Tap to open. The gate closes by itself.')}
         {sending && 'Sending command…'}
         {opened && 'Gate Opened!'}
         {phase.kind === 'timeout' && TIMEOUT_MESSAGE}

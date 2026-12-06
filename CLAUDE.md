@@ -66,6 +66,20 @@ Read `web/node_modules/next/dist/docs/` before using a Next API — it differs f
    (`insertOpenEvent` in `lib/gates.ts`). Guests can't use `postgres_changes` (RLS), so the guest button
    polls `guestEventStatusAction`.
 
+## Roles, gate lifecycle and the dashboard
+
+- `member`: open, see activity, set **its own** nickname. `admin`/`owner`: + rename the gate (global name), pair /
+  unpair the controller, learn the remote, members, invites, guest passes. `owner` only: delete the gate (Settings →
+  Danger Zone, type the exact global name; every FK to `gates` is ON DELETE CASCADE). Enforced in server actions
+  (`app/actions/gates.ts`) and route guards (setup page redirects members).
+- Display name everywhere = `coalesce(gate_members.custom_name, gates.name)` (`listUserGates`, `getGateNames`).
+- Unpair (`unpairControllerAction`) clears the secret, pairing code, `last_seen_at` and `rf_*`; members and history stay.
+  A running device notices on its next RPC (28000); the simulator then exits with `Unpaired or gate deleted — exiting`.
+- Dashboard (`app/_components/gate-controls.tsx`), online/offline strictly from Presence (`GatePresenceProvider`, one
+  subscription shared by the badge and the controls): never connected (`last_seen_at` null) → setup card / "ask the
+  owner"; offline → muted OPEN ("tap to try anyway") + disabled learn; online without remote → learn banner; online
+  with remote → just the OPEN button.
+
 ## Developer Mode & simulated gates
 
 - `/gates/new` has a **Developer Mode** switch. Turning it on asks for a PIN checked only in
@@ -97,7 +111,7 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
 
 - `profiles(id → auth.users, email, full_name, phone E.164 unique, created_at)`
 - `gates(id, name, owner_id, device_secret (legacy, NULL), device_secret_hash, pairing_code_hash, pairing_expires_at, last_seen_at, created_at)`
-- `gate_members(gate_id, user_id, role gate_role 'owner'|'admin'|'member', added_at)` PK (gate_id, user_id)
+- `gate_members(gate_id, user_id, role gate_role 'owner'|'admin'|'member', custom_name (per-user nickname, 1–60), added_at)` PK (gate_id, user_id)
 - `gate_invites(id, gate_id, token, role, created_by, expires_at default now()+48h, created_at)`
 - `gate_events(id, gate_id, triggered_by (NULL for guests), guest_pass_id, actor_label, status event_status 'pending'|'executed'|'expired', created_at, executed_at)`
 - `guest_passes(id, gate_id, created_by, label, token_hash unique, expires_at, revoked_at, created_at)` — RLS on, no policies
@@ -114,7 +128,9 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
   `last_seen_at`, guest passes), `003_rf_learning.sql` (`rf_learn_sessions`, learn RPCs, `gates.rf_*`,
   `device_boot_checkin(..., p_has_rf, p_rf_bits, p_rf_protocol)`), `004_developer_mode_and_sim_gates.sql`
   (`gates.is_simulated`, `dev_mode_unlock_attempts`), `005_fix_rls_recursion.sql` (membership RLS via
-  SECURITY DEFINER helpers). Run a migration **before** deploying
+  SECURITY DEFINER helpers), `006_gate_lifecycle_and_permissions.sql` (`gate_members.custom_name`,
+  `device_confirm_rf_learned`, browser may only UPDATE its own `custom_name` and (managers) `gates.name`; no browser
+  inserts on `gate_events`/`gate_members`; invite tokens readable only by managers). Run a migration **before** deploying
   web code that depends on it.
 
 ## Data access conventions (`web/`)

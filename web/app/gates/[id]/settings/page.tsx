@@ -2,14 +2,24 @@ import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
-import { ArrowLeft, RadioTower, ShieldCheck, Ticket } from 'lucide-react';
+import { ArrowLeft, Cpu, RadioTower, ShieldCheck, Ticket } from 'lucide-react';
 import { requireUser } from '@/lib/auth';
-import { getGateDeviceStatus, getGateMembers, getGateName, getMembershipRole, listActiveGuestPasses } from '@/lib/gates';
+import { getGateDeviceStatus, getGateMembers, getGateNames, getMembershipRole, listActiveGuestPasses } from '@/lib/gates';
 import { canManage, formatDateTime, formatPhoneForDisplay, isUuid } from '@/lib/utils';
 import { Card, iconButtonClass, PageLoading, RoleBadge } from '@/app/_components/ui';
 import { GuestPassCreator } from '@/app/_components/guest-pass-creator';
 import { RfLearnButton } from '@/app/_components/rf-learn';
-import { AddMemberForm, InviteLinkGenerator, PairDeviceCard, RemoveMemberButton, RevokeGuestPassButton } from './settings-client';
+import {
+  AddMemberForm,
+  DeleteGateCard,
+  InviteLinkGenerator,
+  NicknameForm,
+  PairDeviceCard,
+  RemoveMemberButton,
+  RenameGateForm,
+  RevokeGuestPassButton,
+  UnpairControllerButton,
+} from './settings-client';
 
 export const metadata: Metadata = { title: 'Gate settings · MySmartGate' };
 
@@ -30,7 +40,10 @@ async function Settings({ params }: { params: PageProps<'/gates/[id]/settings'>[
   const role = await getMembershipRole(gateId, user.id);
   if (!role) notFound();
 
-  const gateName = (await getGateName(gateId)) ?? 'Gate';
+  const names = await getGateNames(gateId, user.id);
+  if (!names) notFound();
+  const gateName = names.displayName;
+  const nickname = <NicknameForm gateId={gateId} globalName={names.globalName} current={names.customName} />;
   const back = (
     <header className="mb-6 flex items-center gap-3">
       <Link href={`/?gate=${gateId}`} className={iconButtonClass} aria-label="Back to gate">
@@ -49,10 +62,13 @@ async function Settings({ params }: { params: PageProps<'/gates/[id]/settings'>[
     return (
       <>
         {back}
-        <Card className="text-center">
-          <ShieldCheck className="mx-auto mb-3 h-10 w-10 text-white/30" aria-hidden />
-          <p className="text-white/60">Only the gate owner or an admin can manage members.</p>
-        </Card>
+        <div className="space-y-5">
+          {nickname}
+          <Card className="text-center">
+            <ShieldCheck className="mx-auto mb-3 h-10 w-10 text-white/30" aria-hidden />
+            <p className="text-white/60">Members, the controller and guest passes are managed by the gate owner or an admin.</p>
+          </Card>
+        </div>
       </>
     );
   }
@@ -66,6 +82,9 @@ async function Settings({ params }: { params: PageProps<'/gates/[id]/settings'>[
   return (
     <div className="space-y-5">
       {back}
+
+      {nickname}
+      <RenameGateForm gateId={gateId} globalName={names.globalName} />
 
       <Card className="p-0">
         <h2 className="border-b border-white/10 px-5 py-3 text-sm font-semibold text-white/70">
@@ -143,12 +162,27 @@ async function Settings({ params }: { params: PageProps<'/gates/[id]/settings'>[
             of your existing gate remote with its 433 MHz receiver.
           </p>
         )}
-        {device.paired ? (
+        {device.paired && device.lastSeenAt ? (
           <RfLearnButton gateId={gateId} gateName={gateName} label={device.rf ? 'Replace remote control' : 'Start remote scan'} />
         ) : (
           <p className="text-xs text-white/40">Pair the ESP32 controller first (above).</p>
         )}
       </Card>
+
+      {device.paired && (
+        <Card className="space-y-3">
+          <h2 className="flex items-center gap-2 font-semibold">
+            <Cpu className="h-5 w-5 text-red-300" aria-hidden /> Controller
+          </h2>
+          <p className="text-sm text-white/50">
+            Disconnect the ESP32 from this gate, e.g. before giving it away or replacing it. Its learned remote is cleared;
+            members, guest passes and activity stay.
+          </p>
+          <UnpairControllerButton gateId={gateId} />
+        </Card>
+      )}
+
+      {role === 'owner' && <DeleteGateCard gateId={gateId} globalName={names.globalName} />}
     </div>
   );
 }

@@ -2,14 +2,18 @@
 
 import { useState, useTransition, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
-import { Cpu, Link2, MessageCircle, Trash2, UserPlus } from 'lucide-react';
+import { Cpu, Link2, MessageCircle, Pencil, Tag, Trash2, TriangleAlert, Unplug, UserPlus } from 'lucide-react';
 import {
   addMemberByPhoneAction,
   cancelPairingCodeAction,
   createInviteLinkAction,
+  deleteGateAction,
   generatePairingCodeAction,
   removeMemberAction,
+  renameGateAction,
   revokeGuestPassAction,
+  setGateNicknameAction,
+  unpairControllerAction,
 } from '@/app/actions/gates';
 import { Countdown } from '@/app/_components/countdown';
 import { Alert, Card, Field, inputClass, primaryButtonClass, secondaryButtonClass, Spinner } from '@/app/_components/ui';
@@ -265,5 +269,192 @@ export function RevokeGuestPassButton({ gateId, passId, label }: { gateId: strin
     >
       {pending ? <Spinner className="h-4 w-4" /> : 'Revoke'}
     </button>
+  );
+}
+
+/** "My Gate Nickname": a private name for this gate, shown only to the current user. Any role. */
+export function NicknameForm({ gateId, globalName, current }: { gateId: string; globalName: string; current: string | null }) {
+  const router = useRouter();
+  const [value, setValue] = useState(current ?? '');
+  const [msg, setMsg] = useState<{ kind: 'error' | 'success'; text: string } | null>(null);
+  const [pending, startTransition] = useTransition();
+
+  const save = (name: string) => {
+    setMsg(null);
+    startTransition(async () => {
+      const res = await setGateNicknameAction(gateId, name);
+      if (!res.ok) return setMsg({ kind: 'error', text: res.error });
+      setValue(name.trim());
+      setMsg({ kind: 'success', text: name.trim() ? 'Nickname saved.' : 'Nickname cleared.' });
+      router.refresh();
+    });
+  };
+
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    save(value);
+  };
+
+  return (
+    <Card>
+      <form onSubmit={onSubmit} className="space-y-4">
+        <h2 className="flex items-center gap-2 font-semibold">
+          <Tag className="h-5 w-5 text-emerald-400" aria-hidden /> My Gate Nickname
+        </h2>
+        <Field label="Nickname (only you see it)" htmlFor="nickname" hint={`Leave empty to use the gate name: ${globalName}`}>
+          <input
+            id="nickname"
+            dir="auto"
+            maxLength={60}
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            placeholder={globalName}
+            className={inputClass}
+          />
+        </Field>
+        <div className="grid grid-cols-2 gap-2">
+          <button type="submit" disabled={pending} className={primaryButtonClass}>
+            {pending ? <Spinner className="border-black/20 border-t-black" /> : 'Save'}
+          </button>
+          <button type="button" disabled={pending || !current} onClick={() => save('')} className={secondaryButtonClass}>
+            Clear
+          </button>
+        </div>
+        {msg && <Alert kind={msg.kind}>{msg.text}</Alert>}
+      </form>
+    </Card>
+  );
+}
+
+/** Global gate name, for every member (owner/admin). */
+export function RenameGateForm({ gateId, globalName }: { gateId: string; globalName: string }) {
+  const router = useRouter();
+  const [value, setValue] = useState(globalName);
+  const [msg, setMsg] = useState<{ kind: 'error' | 'success'; text: string } | null>(null);
+  const [pending, startTransition] = useTransition();
+
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    setMsg(null);
+    startTransition(async () => {
+      const res = await renameGateAction(gateId, value);
+      if (!res.ok) return setMsg({ kind: 'error', text: res.error });
+      setMsg({ kind: 'success', text: 'Gate renamed for everyone.' });
+      router.refresh();
+    });
+  };
+
+  return (
+    <Card>
+      <form onSubmit={onSubmit} className="space-y-4">
+        <h2 className="flex items-center gap-2 font-semibold">
+          <Pencil className="h-5 w-5 text-emerald-400" aria-hidden /> Global Gate Name
+        </h2>
+        <Field label="Name every member sees (unless they set a nickname)" htmlFor="gate-name">
+          <input
+            id="gate-name"
+            dir="auto"
+            required
+            minLength={2}
+            maxLength={60}
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            className={inputClass}
+          />
+        </Field>
+        <button type="submit" disabled={pending || value.trim() === globalName} className={primaryButtonClass}>
+          {pending ? <Spinner className="border-black/20 border-t-black" /> : 'Rename gate'}
+        </button>
+        {msg && <Alert kind={msg.kind}>{msg.text}</Alert>}
+      </form>
+    </Card>
+  );
+}
+
+/** Forget the paired controller (owner/admin). Members and activity stay. */
+export function UnpairControllerButton({ gateId }: { gateId: string }) {
+  const router = useRouter();
+  const [error, setError] = useState<string | null>(null);
+  const [pending, startTransition] = useTransition();
+
+  const unpair = () => {
+    if (
+      !window.confirm(
+        'Unpair the controller?\n\nThe ESP32 is disconnected from this gate and must be paired again to work. ' +
+          'The learned remote is cleared. Members, guest passes and activity are kept.',
+      )
+    )
+      return;
+    setError(null);
+    startTransition(async () => {
+      const res = await unpairControllerAction(gateId);
+      if (!res.ok) return setError(res.error);
+      router.refresh();
+    });
+  };
+
+  return (
+    <div className="space-y-2">
+      <button
+        type="button"
+        onClick={unpair}
+        disabled={pending}
+        className={cn(secondaryButtonClass, 'w-full text-red-300 hover:bg-red-500/10')}
+      >
+        {pending ? <Spinner className="h-4 w-4" /> : <Unplug className="h-4 w-4" aria-hidden />} Unpair Controller
+      </button>
+      {error && <Alert kind="error">{error}</Alert>}
+    </div>
+  );
+}
+
+/** Danger Zone (owner only): type the exact global name to delete the gate and everything in it. */
+export function DeleteGateCard({ gateId, globalName }: { gateId: string; globalName: string }) {
+  const [typed, setTyped] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [pending, startTransition] = useTransition();
+  const matches = typed === globalName;
+
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!matches) return;
+    setError(null);
+    startTransition(async () => {
+      // On success the action redirects to "/" and never returns.
+      const res = await deleteGateAction(gateId, typed);
+      if (res && !res.ok) setError(res.error);
+    });
+  };
+
+  return (
+    <section className="rounded-2xl border border-red-500/40 bg-red-500/5 p-5">
+      <form onSubmit={onSubmit} className="space-y-4">
+        <h2 className="flex items-center gap-2 font-semibold text-red-300">
+          <TriangleAlert className="h-5 w-5" aria-hidden /> Danger Zone
+        </h2>
+        <p className="text-sm text-white/60">
+          Deleting the gate removes it for every member, revokes all invites and guest passes, and erases its activity
+          history. This cannot be undone.
+        </p>
+        <Field label={`Type "${globalName}" to confirm`} htmlFor="delete-confirm">
+          <input
+            id="delete-confirm"
+            dir="auto"
+            autoComplete="off"
+            value={typed}
+            onChange={(e) => setTyped(e.target.value)}
+            className={inputClass}
+          />
+        </Field>
+        <button
+          type="submit"
+          disabled={!matches || pending}
+          className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-red-600 px-5 text-base font-semibold text-white transition hover:bg-red-500 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          {pending ? <Spinner className="h-4 w-4" /> : <Trash2 className="h-5 w-5" aria-hidden />} Delete Gate
+        </button>
+        {error && <Alert kind="error">{error}</Alert>}
+      </form>
+    </section>
   );
 }

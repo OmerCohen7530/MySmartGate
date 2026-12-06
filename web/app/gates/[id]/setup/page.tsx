@@ -4,10 +4,11 @@ import Link from 'next/link';
 import { notFound, redirect } from 'next/navigation';
 import { X } from 'lucide-react';
 import { requireUser } from '@/lib/auth';
-import { getGateDeviceStatus, getGateName, getMembershipRole } from '@/lib/gates';
+import { getGateDeviceStatus, getGateNames, getMembershipRole } from '@/lib/gates';
 import { canManage, isUuid } from '@/lib/utils';
 import { iconButtonClass, PageLoading, SimBadge } from '@/app/_components/ui';
 import { PresenceBadge } from '@/app/_components/presence-badge';
+import { GatePresenceProvider } from '@/app/_components/gate-presence';
 import { SetupStepper } from './setup-client';
 
 export const metadata: Metadata = { title: 'Set up gate · MySmartGate' };
@@ -30,10 +31,11 @@ async function Setup({ params }: { params: PageProps<'/gates/[id]/setup'>['param
   if (!role) notFound();
   if (!canManage(role)) redirect(`/?gate=${gateId}`);
 
-  const [gateName, device] = await Promise.all([getGateName(gateId), getGateDeviceStatus(gateId)]);
+  const [names, device] = await Promise.all([getGateNames(gateId, user.id), getGateDeviceStatus(gateId)]);
+  const gateName = names?.displayName ?? null;
 
   return (
-    <>
+    <GatePresenceProvider gateId={gateId}>
       <header className="mb-6 flex items-center gap-3">
         <div className="min-w-0 flex-1">
           <p className="text-sm text-white/50">Set up your gate</p>
@@ -44,7 +46,7 @@ async function Setup({ params }: { params: PageProps<'/gates/[id]/setup'>['param
             {device.simulated && <SimBadge />}
           </h1>
         </div>
-        <PresenceBadge gateId={gateId} />
+        <PresenceBadge />
         <Link href={`/?gate=${gateId}`} className={iconButtonClass} aria-label="Close setup">
           <X className="h-5 w-5" aria-hidden />
         </Link>
@@ -55,6 +57,6 @@ async function Setup({ params }: { params: PageProps<'/gates/[id]/setup'>['param
         simulated={device.simulated}
         initial={{ paired: device.paired, lastSeenAt: device.lastSeenAt, rfLearned: !!device.rf }}
       />
-    </>
+    </GatePresenceProvider>
   );
 }

@@ -157,7 +157,7 @@ async function run() {
   });
   if (checkin.error) {
     log('checkin', `rejected: ${checkin.error.message}`);
-    if (checkin.error.code === '28000') fail('This device is no longer paired. Run it again with --fresh and a new code.');
+    if (isRevoked(checkin)) await exitRevoked(supabase);
   } else {
     log('checkin', `ok (${hasRf(nvs) ? `remote ${codeHint(nvs.rf_code)} learned` : 'no remote learned yet - use "Learn remote" in the app'})`);
   }
@@ -212,13 +212,15 @@ async function handleOpenRequest(supabase, nvs, payload, seen) {
     return;
   }
 
-  const { data, error } = await supabase.rpc('device_claim_event', {
+  const claimRes = await supabase.rpc('device_claim_event', {
     p_gate_id: nvs.gate_id,
     p_device_secret: nvs.device_secret,
     p_event_id: eventId,
   });
+  const { data, error } = claimRes;
   if (error) {
     log('open', `claim failed: ${error.message}`);
+    if (isRevoked(claimRes)) await exitRevoked(supabase);
     return;
   }
   log('open', `claim -> ${data}`);
@@ -242,6 +244,7 @@ async function handleLearnStart(supabase, channel, nvs, payload) {
     p_session_id: sessionId,
   });
   log('learn', `claim ${sessionId} -> ${claim.error ? claim.error.message : claim.data}`);
+  if (isRevoked(claim)) await exitRevoked(supabase);
   if (claim.error || claim.data !== 'listening') return;
 
   log('rf-rx', 'Listening for 433MHz remote signal... (MX-RM-5V on GPIO 27, simulated press in 3 s)');
@@ -262,6 +265,14 @@ async function handleLearnStart(supabase, channel, nvs, payload) {
     p_rf_code_hint: codeHint(cap.code),
   });
   log('learn', `reported -> ${fin.error ? fin.error.message : fin.data}`);
+
+  // Confirm the stored remote to the server (gates.rf_learned_at = now()) once it is safely in NVS.
+  const confirm = await supabase.rpc('device_confirm_rf_learned', {
+    p_gate_id: nvs.gate_id,
+    p_device_secret: nvs.device_secret,
+  });
+  log('learn', `confirm rf_learned -> ${confirm.error ? confirm.error.message : confirm.data}`);
+  if (isRevoked(confirm)) await exitRevoked(supabase);
 
   // The full code never leaves the device: the public broadcast carries only a hint.
   await channel.send({
@@ -288,6 +299,18 @@ async function loadSupabase() {
   // Prefer the ESM build next to the CJS entry, fall back to the CJS one.
   const mjs = entry.replace(/main\/index\.js$/, 'module/index.js').replace(/index\.cjs$/, 'index.mjs');
   return import(pathToFileURL(existsSync(mjs) ? mjs : entry).href);
+}
+
+/** The gate was unpaired or deleted: the server no longer accepts this device's secret. */
+function isRevoked(res) {
+  return res?.error?.code === '28000' || res?.status === 401 || res?.status === 403;
+}
+
+async function exitRevoked(supabase) {
+  log('device', 'Unpaired or gate deleted — exiting');
+  console.log('          Pair again with: node scripts/esp32-sim.mjs --fresh');
+  await supabase.removeAllChannels().catch(() => {});
+  process.exit(0);
 }
 
 function fail(msg) {

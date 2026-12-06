@@ -1,16 +1,16 @@
 import { Suspense } from 'react';
 import Link from 'next/link';
-import { Cpu, History, Plus, RadioTower, Settings, Ticket } from 'lucide-react';
+import { Cpu, History, Plus, Settings, Ticket } from 'lucide-react';
 import { requireUser } from '@/lib/auth';
 import { getGateDeviceStatus, getRecentEvents, listUserGates, type GateDeviceStatus, type GateEventRow } from '@/lib/gates';
 import { canManage, cn, formatDateTime, type EventStatus } from '@/lib/utils';
 import { BrandMark, Card, iconButtonClass, PageLoading, primaryButtonClass, RoleBadge, SimBadge } from './_components/ui';
-import { OpenGateButton } from './_components/open-gate-button';
 import { PresenceBadge } from './_components/presence-badge';
 import { LiveEventsRefresher } from './_components/live-events-refresher';
 import { SignOutButton } from './_components/sign-out-button';
 import { GuestPassCreator } from './_components/guest-pass-creator';
-import { RfLearnButton } from './_components/rf-learn';
+import { GateControls } from './_components/gate-controls';
+import { GatePresenceProvider } from './_components/gate-presence';
 
 export default function HomePage({ searchParams }: PageProps<'/'>) {
   return (
@@ -41,8 +41,8 @@ async function Dashboard({ searchParams }: { searchParams: PageProps<'/'>['searc
   const manager = canManage(gate.role);
 
   return (
-    <>
-      <Header settingsHref={manager ? `/gates/${gate.id}/settings` : undefined} />
+    <GatePresenceProvider key={gate.id} gateId={gate.id}>
+      <Header settingsHref={`/gates/${gate.id}/settings`} />
 
       {gates.length > 1 && (
         <nav aria-label="Choose gate" className="-mx-4 mb-4 flex gap-2 overflow-x-auto px-4 pb-1 [scrollbar-width:none]">
@@ -86,30 +86,16 @@ async function Dashboard({ searchParams }: { searchParams: PageProps<'/'>['searc
             <DeviceActivity device={device} pairHref={manager ? `/gates/${gate.id}/setup` : undefined} />
           </div>
         </div>
-        <PresenceBadge gateId={gate.id} />
+        <PresenceBadge />
       </div>
 
-      {device.paired && !device.rf && (
-        <div className="mt-3 rounded-2xl border border-amber-400/30 bg-amber-400/5 p-4">
-          <p className="flex items-center gap-2 font-semibold text-amber-200">
-            <RadioTower className="h-5 w-5" aria-hidden /> Teach the controller your remote
-          </p>
-          <p className="mt-1 text-sm text-white/50">
-            {manager
-              ? 'The controller is paired but does not know your gate remote yet. It takes 30 seconds.'
-              : 'The controller does not know the gate remote yet. Ask the gate owner or an admin to set it up.'}
-          </p>
-          {manager && (
-            <div className="mt-3">
-              <RfLearnButton gateId={gate.id} gateName={gate.name} label="Learn remote control" />
-            </div>
-          )}
-        </div>
-      )}
-
-      <div className="flex flex-1 items-center justify-center py-8">
-        <OpenGateButton key={gate.id} gateId={gate.id} gateName={gate.name} />
-      </div>
+      <GateControls
+        gateId={gate.id}
+        gateName={gate.name}
+        manager={manager}
+        connected={device.paired && device.lastSeenAt !== null}
+        rfLearned={device.rf !== null}
+      />
 
       {manager && (
         <details className="group mb-4 rounded-2xl border border-white/10 bg-white/[0.03]">
@@ -133,7 +119,7 @@ async function Dashboard({ searchParams }: { searchParams: PageProps<'/'>['searc
           + Add another gate
         </Link>
       )}
-    </>
+    </GatePresenceProvider>
   );
 }
 

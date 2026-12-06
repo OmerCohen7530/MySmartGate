@@ -379,3 +379,97 @@ export async function getEventStatusAction(
   if (!data) return fail('Unknown request.');
   return { ok: true, status: data.status as 'pending' | 'executed' | 'expired' };
 }
+
+// ---------------------------------------------------------------------------------------------
+// Gate lifecycle: nickname (any member), rename + unpair (owner/admin), delete (owner)
+// ---------------------------------------------------------------------------------------------
+
+/** Set or clear (empty string) the caller's own nickname for a gate. Never touches the role. */
+export async function setGateNicknameAction(gateId: string, rawName: string): Promise<ActionResult> {
+  const user = await getSessionUser();
+  if (!user) return NOT_SIGNED_IN;
+  if (!isUuid(gateId)) return fail('Unknown gate.');
+  if (!(await getMembershipRole(gateId, user.id))) return fail('You do not have access to this gate.');
+
+  const name = (rawName ?? '').replace(/\s+/g, ' ').trim();
+  if (name.length > 60) return fail('A nickname can be at most 60 characters.');
+
+  const admin = createAdminClient();
+  const { error } = await admin
+    .from('gate_members')
+    .update({ custom_name: name || null })
+    .eq('gate_id', gateId)
+    .eq('user_id', user.id);
+  if (error) return fail('Could not save the nickname. Please try again.');
+
+  revalidatePath('/');
+  revalidatePath(`/gates/${gateId}/settings`);
+  return { ok: true };
+}
+
+/** Rename the gate for everyone (owner/admin). */
+export async function renameGateAction(gateId: string, rawName: string): Promise<ActionResult> {
+  const auth = await requireManager(gateId);
+  if (auth.error) return auth.error;
+  const name = (rawName ?? '').replace(/\s+/g, ' ').trim();
+  if (name.length < 2 || name.length > 60) return fail('Gate name must be 2–60 characters.');
+
+  const admin = createAdminClient();
+  const { error } = await admin.from('gates').update({ name }).eq('id', gateId);
+  if (error) return fail('Could not rename the gate. Please try again.');
+
+  revalidatePath('/');
+  revalidatePath(`/gates/${gateId}/settings`);
+  return { ok: true };
+}
+
+/**
+ * Unpair the controller (owner/admin): forget its secret, activity and remote, keep the gate,
+ * members and history. The old ESP32 / simulator is rejected on its next RPC.
+ */
+export async function unpairControllerAction(gateId: string): Promise<ActionResult> {
+  const auth = await requireManager(gateId);
+  if (auth.error) return auth.error;
+
+  const admin = createAdminClient();
+  const { error } = await admin
+    .from('gates')
+    .update({
+      device_secret: null,
+      device_secret_hash: null,
+      pairing_code_hash: null,
+      pairing_expires_at: null,
+      last_seen_at: null,
+      rf_learned_at: null,
+      rf_bits: null,
+      rf_protocol: null,
+    })
+    .eq('id', gateId);
+  if (error) return fail('Could not unpair the controller. Please try again.');
+
+  revalidatePath('/');
+  revalidatePath(`/gates/${gateId}/settings`);
+  return { ok: true };
+}
+
+/**
+ * Delete the gate (owner only). `confirmName` must equal the global gate name exactly. Cascades to
+ * members, invites, guest passes, learn sessions and the activity log.
+ */
+export async function deleteGateAction(gateId: string, confirmName: string): Promise<ActionResult> {
+  const user = await getSessionUser();
+  if (!user) return NOT_SIGNED_IN;
+  if (!isUuid(gateId)) return fail('Unknown gate.');
+  if ((await getMembershipRole(gateId, user.id)) !== 'owner') return fail('Only the gate owner can delete it.');
+
+  const admin = createAdminClient();
+  const { data: gate } = await admin.from('gates').select('name').eq('id', gateId).maybeSingle();
+  if (!gate) return fail('Unknown gate.');
+  if (confirmName !== gate.name) return fail('Type the gate name exactly to confirm.');
+
+  const { error } = await admin.from('gates').delete().eq('id', gateId);
+  if (error) return fail('Could not delete the gate. Please try again.');
+
+  revalidatePath('/');
+  redirect('/');
+}
