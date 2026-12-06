@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import { CircleCheck, DoorOpen, TriangleAlert } from 'lucide-react';
-import { triggerOpenGateAction } from '@/app/actions/gates';
+import { getEventStatusAction, triggerOpenGateAction } from '@/app/actions/gates';
 import { guestEventStatusAction, guestOpenGateAction } from '@/app/actions/guest';
 import { createClient } from '@/lib/supabase/client';
 import { cn } from '@/lib/utils';
@@ -19,15 +19,18 @@ type Phase =
 const CONFIRM_TIMEOUT_MS = 10_000;
 const OPENED_RESET_MS = 3_000;
 const TIMEOUT_MESSAGE = 'Device did not confirm in time — check gate power/Wi-Fi';
-const GUEST_POLL_MS = 1_000;
+const POLL_MS = 1_000;
 
 /**
  * The big OPEN button. Flow:
  *   tap → triggerOpenGateAction (server: 5 s debounce + insert pending event) → subscribe to
  *   postgres_changes on gate_events id=eq.<eventId> → "Opened!" when status becomes 'executed'.
  *
+ * The confirmation is also polled from the server every second (getEventStatusAction), so the
+ * button never depends on the realtime feed alone.
+ *
  * With `guestToken` (the /guest/<token> page) the open goes through guestOpenGateAction, and the
- * confirmation is polled through guestEventStatusAction: an anonymous visitor cannot subscribe to
+ * confirmation is only polled (guestEventStatusAction): an anonymous visitor cannot subscribe to
  * gate_events, which RLS keeps to gate members.
  */
 export function OpenGateButton({
@@ -96,15 +99,19 @@ export function OpenGateButton({
       onExecuted();
     };
 
+    // Server polling (members and guests).
+    const deadline = Date.now() + CONFIRM_TIMEOUT_MS + 20_000;
+    const poll = async () => {
+      if (done) return;
+      const st = await (guestToken ? guestEventStatusAction(guestToken, eventId) : getEventStatusAction(gateId, eventId)).catch(
+        () => null,
+      );
+      if (st?.ok && st.status === 'executed') return finish();
+      if (!done && Date.now() < deadline && !(st?.ok && st.status === 'expired')) later(poll, POLL_MS);
+    };
+    later(poll, POLL_MS);
+
     if (guestToken) {
-      const deadline = Date.now() + CONFIRM_TIMEOUT_MS + 20_000;
-      const poll = async () => {
-        if (done) return;
-        const st = await guestEventStatusAction(guestToken, eventId).catch(() => null);
-        if (st?.ok && st.status === 'executed') return finish();
-        if (Date.now() < deadline && !(st?.ok && st.status === 'expired')) later(poll, GUEST_POLL_MS);
-      };
-      later(poll, GUEST_POLL_MS);
       later(() => {
         if (!done) setPhase({ kind: 'timeout' });
       }, CONFIRM_TIMEOUT_MS);

@@ -102,14 +102,19 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
 - `gate_events(id, gate_id, triggered_by (NULL for guests), guest_pass_id, actor_label, status event_status 'pending'|'executed'|'expired', created_at, executed_at)`
 - `guest_passes(id, gate_id, created_by, label, token_hash unique, expires_at, revoked_at, created_at)` — RLS on, no policies
 - `device_pair_attempts(id, client, success, created_at)` — RLS on, no policies (pairing throttle)
-- Live on the remote DB (not in `schema.sql`): RLS policies, trigger `on_gate_created` (adds the
+- RLS membership checks go through `public.is_gate_member(gate_id)` / `public.is_gate_manager(gate_id)`
+  (SECURITY DEFINER, migration 005). Never write a policy on `gate_members` that selects from
+  `gate_members` directly: it recurses (42P17) and silently breaks every browser read and
+  postgres_changes feed that depends on it.
+- Live on the remote DB (not in `schema.sql`): the remaining RLS policies, trigger `on_gate_created` (adds the
   creator as `owner` in `gate_members`), `supabase_realtime` publication on `gate_events`.
 - Migrations (applied with the Supabase CLI, tracked in `supabase_migrations`; see the skills above):
   `001_device_rpc.sql` (claim RPC +
   broadcast trigger), `002_pairing_and_guest_passes.sql` (hashed secrets, pairing, `device_boot_checkin`,
   `last_seen_at`, guest passes), `003_rf_learning.sql` (`rf_learn_sessions`, learn RPCs, `gates.rf_*`,
   `device_boot_checkin(..., p_has_rf, p_rf_bits, p_rf_protocol)`), `004_developer_mode_and_sim_gates.sql`
-  (`gates.is_simulated`, `dev_mode_unlock_attempts`). Run a migration **before** deploying
+  (`gates.is_simulated`, `dev_mode_unlock_attempts`), `005_fix_rls_recursion.sql` (membership RLS via
+  SECURITY DEFINER helpers). Run a migration **before** deploying
   web code that depends on it.
 
 ## Data access conventions (`web/`)

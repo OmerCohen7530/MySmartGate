@@ -361,3 +361,21 @@ export async function getGateSetupStatusAction(gateId: string): Promise<ActionRe
   const d = await getGateDeviceStatus(gateId);
   return { ok: true, status: { paired: d.paired, lastSeenAt: d.lastSeenAt, rfLearned: !!d.rf } };
 }
+
+/**
+ * Status of an open event, for members. The OPEN button polls this next to its postgres_changes
+ * subscription, so "Opened!" shows even when the realtime feed is late or unavailable.
+ */
+export async function getEventStatusAction(
+  gateId: string,
+  eventId: string,
+): Promise<ActionResult<{ status: 'pending' | 'executed' | 'expired' }>> {
+  const user = await getSessionUser();
+  if (!user) return NOT_SIGNED_IN;
+  if (!isUuid(gateId) || !isUuid(eventId)) return fail('Unknown request.');
+  if (!(await getMembershipRole(gateId, user.id))) return fail('You do not have access to this gate.');
+  const admin = createAdminClient();
+  const { data } = await admin.from('gate_events').select('status').eq('id', eventId).eq('gate_id', gateId).maybeSingle();
+  if (!data) return fail('Unknown request.');
+  return { ok: true, status: data.status as 'pending' | 'executed' | 'expired' };
+}
