@@ -34,7 +34,8 @@ From the phone, a user taps **OPEN GATE**. The request goes through the backend,
 - **Live online/offline status at no database cost.** Device liveness uses in-memory Realtime **Presence** instead of heartbeat rows, so it adds no writes or storage to Postgres.
 - **Secure by design.** The device can only *claim* a fresh, pending event through a `SECURITY DEFINER` RPC that verifies its secret. A forged message cannot open the gate. Service-role keys and device secrets never reach the browser.
 - **Zero-secret device pairing.** No credentials are compiled into the firmware. The ESP32 opens a `MySmartGate-Setup` Wi-Fi with a captive portal; the owner enters home Wi-Fi and a **6-digit, 10-minute, single-use code** from the app, and the device receives its credentials and keeps them in NVS.
-- **Multi-user access control.** Owner / admin / member roles, add members by phone number, and shareable 48-hour **magic invite links** (one-tap WhatsApp share) that redeem automatically after sign-up.
+- **Multi-user access control.** Owner / admin / member roles with strict permissions (members open; admins manage; only the owner deletes), add members by phone number, and shareable 48-hour **magic invite links** (one-tap WhatsApp share) that redeem automatically after sign-up.
+- **Personal gate nicknames.** Every member can give a gate a private name ("Mom's house") without changing it for anyone else.
 - **Learn the remote from the app.** Tap *Start remote scan*, press the physical remote next to the controller, and watch an animated radar screen turn into a green checkmark with a *Test Open* button. No codes to sniff or type.
 - **Time-window guest passes.** A labelled link ("Courier", "Technician") that opens the gate for 1 h – 7 days or until a custom time, **without an account**, revocable at any moment and shown in the audit log.
 - **Installable mobile PWA.** Dark, high-contrast, one-handed UI with large touch targets, designed to be used from a car. It handles right-to-left (Hebrew) user content.
@@ -173,11 +174,12 @@ Server Actions are public HTTP endpoints, so every action re-checks the caller's
 |---|---|
 | **Authentication** | Email + password via Supabase Auth, an email-confirmation callback, and the session refreshed in Next.js `proxy.ts`. |
 | **Identity** | Phone numbers normalized to **E.164** (`050-1234567` → `+972501234567`) and unique per account. |
-| **Dashboard** | Gate selector for users with several gates, live Online/Offline badge, a large animated OPEN button with haptic feedback, and the audit log. |
+| **Dashboard** | Gate selector for users with several gates, live Online/Offline badge, a large animated OPEN button with haptic feedback, and the audit log. A state machine driven strictly by Realtime Presence: *not set up* (setup card for managers, "ask the owner" for members) → *offline* (muted "tap to try anyway" button, remote learning disabled) → *online without a remote* (learn banner) → *ready* (just the green OPEN button). |
+| **Gate lifecycle** | Per-user nickname for everyone; managers rename the gate globally, re-learn the remote and **unpair** the controller (keeps members and history); the owner can **delete** the gate from a Danger Zone by typing its exact name (cascades to members, invites, passes and activity). |
 | **Gate onboarding** | Create a gate with just a name, then pair (or replace) the ESP32 from the settings with a 6-digit code and a live countdown. No secrets to copy. |
 | **Guest passes** | Label + duration (1 h, 4 h, 24 h, 7 days or a custom date-time), copy / WhatsApp share, list of active passes with **Revoke**, and a public `/guest/<token>` page with the OPEN button. |
 | **Device activity** | "Last active 5m ago" / "Not paired yet" on the dashboard, from `gates.last_seen_at` (written on boot and on executed opens only). |
-| **Member management** | Add by phone, change roles, remove members. The owner can never be removed or downgraded. |
+| **Member management** | Add by phone, change roles, remove members (owner / admin only). The owner can never be removed or downgraded. |
 | **Invites** | 48-hour links with a chosen role, copy / WhatsApp share, automatic redemption after login or sign-up. Redeeming never lowers an existing member's role. |
 | **Firmware** | Captive-portal setup with Wi-Fi scan, credentials in NVS, hold BOOT 5 s to factory-reset, non-blocking loop, Wi-Fi reconnect with exponential backoff, Phoenix heartbeats with dead-connection detection, automatic channel re-join, NTP time sync, optional TLS certificate pinning. |
 
@@ -219,11 +221,14 @@ erDiagram
         text device_secret_hash "SHA-256"
         text pairing_code_hash "10 min, single use"
         timestamptz last_seen_at
+        timestamptz rf_learned_at
+        bool is_simulated
     }
     gate_members {
         uuid gate_id PK
         uuid user_id PK
         enum role "owner, admin, member"
+        text custom_name "per-user nickname"
     }
     gate_invites {
         uuid id PK
@@ -249,7 +254,7 @@ erDiagram
     }
 ```
 
-The full schema is in [`web/supabase/schema.sql`](web/supabase/schema.sql), and the device functions are in [`web/supabase/migrations/001_device_rpc.sql`](web/supabase/migrations/001_device_rpc.sql).
+The full schema is in [`web/supabase/schema.sql`](web/supabase/schema.sql), and every change since is a numbered migration in [`web/supabase/migrations/`](web/supabase/migrations/). Every foreign key to `gates` is `ON DELETE CASCADE`.
 
 ---
 
@@ -294,10 +299,19 @@ MySmartGate/
 
 ### 1. Database
 
-In the Supabase SQL Editor, run:
-1. [`web/supabase/schema.sql`](web/supabase/schema.sql), then add your RLS policies.
-2. [`web/supabase/migrations/001_device_rpc.sql`](web/supabase/migrations/001_device_rpc.sql) for the device trigger and RPC.
-3. [`web/supabase/migrations/002_pairing_and_guest_passes.sql`](web/supabase/migrations/002_pairing_and_guest_passes.sql) for pairing, device activity and guest passes.
+1. In the Supabase SQL Editor, run [`web/supabase/schema.sql`](web/supabase/schema.sql).
+2. Apply the migrations in order with the Supabase CLI (from `web/`, linked to your project):
+   ```bash
+   supabase db push --remote
+   ```
+   | Migration | Adds |
+   |---|---|
+   | `001_device_rpc.sql` | Device broadcast trigger and the `device_claim_event` RPC |
+   | `002_pairing_and_guest_passes.sql` | Hashed secrets, 6-digit pairing, device activity, guest passes |
+   | `003_rf_learning.sql` | Over-the-air remote learning sessions and RPCs |
+   | `004_developer_mode_and_sim_gates.sql` | Simulated gates and the Developer Mode PIN throttle |
+   | `005_fix_rls_recursion.sql` | Membership RLS through `SECURITY DEFINER` helpers |
+   | `006_gate_lifecycle_and_permissions.sql` | Per-user nicknames, `device_confirm_rf_learned`, strict browser privileges |
 
 Then:
 - Enable Realtime on `gate_events`.
@@ -348,7 +362,7 @@ node scripts/esp32-sim.mjs --fresh   # brand-new virtual ESP32: asks for the 6-d
                                      # then goes online (check-in, presence, remote learning, opens)
 ```
 
-Add `--url http://localhost:3000` to pair against a local dev server. In the app, unlock **Developer Mode** on the *New gate* screen (PIN from `DEV_MODE_PIN`) to create gates marked `SIM` for the simulator.
+Add `--url http://localhost:3000` to pair against a local dev server. If the gate is unpaired or deleted, the simulator logs `Unpaired or gate deleted — exiting` on its next server call and exits cleanly. In the app, unlock **Developer Mode** on the *New gate* screen (PIN from `DEV_MODE_PIN`) to create gates marked `SIM` for the simulator.
 
 > **Note:** the firmware replays a **fixed-code** remote. Rolling-code (e.g. KeeLoq) receivers cannot be controlled by signal replay.
 
@@ -382,6 +396,7 @@ This project was built using an **agentic, AI-assisted workflow** with Claude Co
 - Guest tokens are 256-bit random values stored as hashes. Passes can be revoked instantly, and guest pages send `no-referrer` and `noindex`.
 - The device holds only the public anon key plus its own gate's secret, so it cannot read any table.
 - Every Server Action validates input (UUIDs, tokens, E.164 phones) and the caller's role before acting.
+- The browser can write almost nothing directly: column privileges allow only a member's own `custom_name` and, for owners/admins, the gate name. Opening, membership, roles, invites and device state change only through Server Actions, and invite tokens are readable only by the gate's managers.
 - Commands are debounced on the server (5 s), rejected if stale (15 s, by the database clock), and claimed atomically, so a command executes **at most once**.
 
 ---
