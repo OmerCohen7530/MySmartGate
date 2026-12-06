@@ -8,10 +8,7 @@
 #include <WiFiClientSecure.h>
 
 #include "config.h"
-
-#if __has_include("rf_config.h")
-#include "rf_config.h"  // optional API_ROOT_CA
-#endif
+#include "rf.h"
 
 namespace {
 
@@ -27,6 +24,13 @@ String pendingCode;
 String reasonText;
 String networks[20];
 int networkCount = 0;
+
+// Optional "Learn remote" on the portal page. The captured code goes into NVS with the form.
+enum class Learn { Idle, Scanning, Captured, Timeout };
+Learn learnState = Learn::Idle;
+unsigned long learnUntil = 0;
+bool haveLearned = false;
+RfCapture learned = {0, 0, 0, 0};
 
 State state = State::Idle;
 String message;
@@ -81,7 +85,13 @@ input:focus{outline:none;border-color:#34d399}.code{font:600 28px ui-monospace,m
 button{width:100%;min-height:52px;margin-top:24px;border:0;border-radius:12px;background:#10b981;color:#000;font-size:17px;font-weight:700}
 .hint{font-size:12px;color:#6b7684;margin-top:4px}.note{border-radius:12px;padding:12px 14px;font-size:14px;margin-bottom:16px}
 .warn{background:#3b2a0a;color:#fcd34d}.err{background:#3b0d0d;color:#fca5a5}.ok{background:#06301f;color:#6ee7b7}
-a{color:#34d399}.spin{width:36px;height:36px;border:4px solid #1f2937;border-top-color:#34d399;border-radius:50%;margin:24px auto;animation:s 1s linear infinite}
+a{color:#34d399}.box{border:1px solid #2a313b;border-radius:14px;padding:16px;margin-top:20px}
+.box h2{font-size:16px;margin:0 0 4px}.ghost{background:#1b222c;color:#e8ecf1;margin-top:12px;min-height:46px}
+.radar{position:relative;width:120px;height:120px;margin:18px auto}.radar i{position:absolute;inset:0;border:2px solid #34d399;border-radius:50%;opacity:0;animation:r 2.4s ease-out infinite}
+.radar i:nth-child(2){animation-delay:.8s}.radar i:nth-child(3){animation-delay:1.6s}
+.radar b{position:absolute;inset:38px;border-radius:12px;background:#10b981;display:flex;align-items:center;justify-content:center;font-size:22px}
+@keyframes r{0%{transform:scale(.35);opacity:.9}100%{transform:scale(1);opacity:0}}
+.bar{height:6px;border-radius:3px;background:#1f2937;overflow:hidden}.bar span{display:block;height:100%;background:#34d399;transition:width .5s linear}.spin{width:36px;height:36px;border:4px solid #1f2937;border-top-color:#34d399;border-radius:50%;margin:24px auto;animation:s 1s linear infinite}
 @keyframes s{to{transform:rotate(360deg)}}
 </style></head><body><main><h1>MySmartGate setup</h1>)HTML";
 
@@ -110,7 +120,32 @@ void sendForm(const String &error) {
 
   h += F("<label for=\"server\">Server URL</label><input id=\"server\" name=\"server\" type=\"url\" required value=\"");
   h += esc(current.apiBaseUrl.length() ? current.apiBaseUrl : String(DEFAULT_API_BASE_URL));
-  h += F("\"><button type=\"submit\">Connect &amp; pair</button></form></main></body></html>");
+  h += F("\">");
+
+  // Optional: learn the gate remote now (or later from the app).
+  h += F("<div class=\"box\"><h2>Gate remote <span style=\"color:#6b7684;font-weight:400\">(optional)</span></h2>"
+         "<p class=\"hint\" id=\"lrnote\">");
+  if (haveLearned) h += "Learned: code " + Rf::codeHint(learned.code) + ", " + String(learned.bits) + " bits. Saved with the form.";
+  else if (current.hasRf()) h += "This controller already knows a remote (" + Rf::codeHint(current.rfCode) + "). Learn again to replace it.";
+  else h += F("Teach the controller your gate remote now, or skip and do it later from the app.");
+  h += F("</p><div id=\"lr\" style=\"display:none\"><div class=\"radar\"><i></i><i></i><i></i><b>&#128225;</b></div>"
+         "<p id=\"lrmsg\" style=\"text-align:center;margin:0 0 10px\">Waiting for remote signal…</p>"
+         "<div class=\"bar\"><span id=\"lrbar\" style=\"width:100%\"></span></div></div>"
+         "<button type=\"button\" class=\"ghost\" id=\"lrbtn\" onclick=\"learn()\">Learn remote</button></div>");
+  h += F("<button type=\"submit\">Connect &amp; pair</button></form>"
+         "<script>"
+         "function learn(){var b=document.getElementById('lrbtn');b.disabled=true;"
+         "document.getElementById('lr').style.display='block';"
+         "document.getElementById('lrmsg').textContent='Waiting for remote signal… Hold your gate remote near the controller and press its open button.';"
+         "fetch('/learn',{method:'POST'}).then(lpoll)}"
+         "function lpoll(){fetch('/learn/status').then(r=>r.json()).then(s=>{"
+         "document.getElementById('lrbar').style.width=(s.remaining_ms/300)+'%';"
+         "if(s.state==='scanning'){setTimeout(lpoll,500);return}"
+         "document.getElementById('lr').style.display='none';var b=document.getElementById('lrbtn');b.disabled=false;"
+         "if(s.state==='captured'){document.getElementById('lrnote').innerHTML='&#9989; Learned: code '+s.hint+', '+s.bits+' bits, protocol '+s.protocol+'. Saved with the form.';b.textContent='Learn again'}"
+         "else{document.getElementById('lrnote').textContent='No signal in 30 s. Hold the remote closer and try again, or skip.';b.textContent='Try again'}"
+         "}).catch(()=>setTimeout(lpoll,1000))}"
+         "</script></main></body></html>");
   server.send(200, "text/html; charset=utf-8", h);
 }
 
@@ -161,6 +196,12 @@ void handleSave() {
   pending.apiBaseUrl.trim();
   while (pending.apiBaseUrl.endsWith("/")) pending.apiBaseUrl.remove(pending.apiBaseUrl.length() - 1);
   pendingCode = digitsOnly(server.arg("code"));
+  if (haveLearned) {
+    pending.rfCode = learned.code;
+    pending.rfBits = learned.bits;
+    pending.rfProtocol = learned.protocol;
+    pending.rfPulseUs = learned.pulseUs;
+  }
 
   if (pending.wifiSsid.isEmpty()) return sendForm("Enter the Wi-Fi network name.");
   if (!pending.apiBaseUrl.startsWith("https://") && !pending.apiBaseUrl.startsWith("http://"))
@@ -172,6 +213,34 @@ void handleSave() {
   WiFi.begin(pending.wifiSsid.c_str(), pending.wifiPass.c_str());
   setState(State::Connecting, "Connecting to " + pending.wifiSsid + "…");
   sendProgress();
+}
+
+void handleLearnStart() {
+  lastActivity = millis();
+  Rf::startLearn();
+  learnState = Learn::Scanning;
+  learnUntil = millis() + RF_LEARN_TIMEOUT_MS;
+  server.send(202, "application/json", "{\"state\":\"scanning\"}");
+}
+
+void handleLearnStatus() {
+  lastActivity = millis();
+  JsonDocument doc;
+  doc["state"] = learnState == Learn::Scanning ? "scanning"
+                 : learnState == Learn::Captured ? "captured"
+                 : learnState == Learn::Timeout ? "timeout"
+                                                : "idle";
+  long remaining = learnState == Learn::Scanning ? (long)(learnUntil - millis()) : 0;
+  doc["remaining_ms"] = remaining > 0 ? remaining : 0;
+  if (learnState == Learn::Captured) {
+    doc["hint"] = Rf::codeHint(learned.code);
+    doc["bits"] = learned.bits;
+    doc["protocol"] = learned.protocol;
+  }
+  String out;
+  serializeJson(doc, out);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", out);
 }
 
 void handleStatus() {
@@ -266,6 +335,8 @@ void begin(const DeviceConfig &cfg, const String &reason) {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/save", HTTP_POST, handleSave);
   server.on("/status", HTTP_GET, handleStatus);
+  server.on("/learn", HTTP_POST, handleLearnStart);
+  server.on("/learn/status", HTTP_GET, handleLearnStatus);
   server.onNotFound(handleCaptive);
   server.begin();
 
@@ -278,8 +349,22 @@ void loop() {
   server.handleClient();
   unsigned long now = millis();
 
-  // Slow blink: setup mode.
-  digitalWrite(PIN_STATUS_LED, (now / 500) % 2);
+  // Slow blink: setup mode. Fast blink: listening for the remote.
+  digitalWrite(PIN_STATUS_LED, (now / (learnState == Learn::Scanning ? 150 : 500)) % 2);
+
+  if (learnState == Learn::Scanning) {
+    RfCapture cap;
+    if (Rf::pollLearn(cap)) {
+      Rf::stopLearn();
+      learned = cap;
+      haveLearned = true;
+      learnState = Learn::Captured;
+      Serial.printf("[setup] remote learned: %s, %u bits, protocol %u\n", Rf::codeHint(cap.code).c_str(), cap.bits, cap.protocol);
+    } else if ((long)(now - learnUntil) >= 0) {
+      Rf::stopLearn();
+      learnState = Learn::Timeout;
+    }
+  }
 
   switch (state) {
     case State::Connecting:

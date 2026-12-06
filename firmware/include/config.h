@@ -1,25 +1,21 @@
-// MySmartGate — hardware wiring, timing and defaults. No secrets here: Wi-Fi and gate credentials
-// live in NVS (written by the setup portal), the RF code in rf_config.h (git-ignored).
+// MySmartGate — hardware wiring, timing and defaults. No secrets here: Wi-Fi, gate credentials and
+// the learned RF remote code all live in NVS (setup portal / "Learn remote" in the app).
 #pragma once
 
-// --- CC1101 wiring (ESP32 VSPI) -------------------------------------------------------------
-//  CC1101   ESP32
-//  VCC   -> 3V3          (never 5 V)
-//  GND   -> GND
-//  SCK   -> GPIO 18
-//  MISO  -> GPIO 19 (GDO1)
-//  MOSI  -> GPIO 23
-//  CSN   -> GPIO 5
-//  GDO0  -> GPIO 4       (data line driven by RCSwitch)
-#define PIN_CC1101_SCK  18
-#define PIN_CC1101_MISO 19
-#define PIN_CC1101_MOSI 23
-#define PIN_CC1101_CSN  5
-#define PIN_CC1101_GDO0 4
+// --- 433 MHz radio: FS1000A transmitter + MX-RM-5V receiver (ESP32 30-pin "32D" board) -------
+//  FS1000A (TX)   ESP32                 MX-RM-5V (RX)   ESP32
+//  VCC   -> VIN (5 V)                   VCC   -> VIN (5 V)
+//  GND   -> GND                         GND   -> GND
+//  DATA  -> GPIO 4                      DATA  -> GPIO 27 through a divider: DATA-1k-GPIO27-2k-GND
+//  ATAD/ANT: 17.3 cm wire               (the receiver outputs 5 V; ESP32 inputs are 3.3 V only)
+#define PIN_RF_TX       4      // FS1000A DATA
+#define PIN_RF_RX       27     // MX-RM-5V DATA (via 1k/2k divider)
+#define RF_REPEAT       12     // RCSwitch repeats per OPEN burst
+#define RF_LEARN_TIMEOUT_MS 30000UL
+#define RF_LEARN_MIN_BITS   12  // shorter decodes are treated as noise
 
 #define PIN_STATUS_LED  2      // on-board LED on most ESP32 dev boards
 #define PIN_BOOT_BUTTON 0      // on-board BOOT button (active LOW)
-#define CC1101_TX_POWER 10     // dBm: -30, -20, -15, -10, 0, 5, 7, 10
 
 // --- Provisioning ---------------------------------------------------------------------------
 #define DEFAULT_API_BASE_URL     "https://my-smart-gate.vercel.app"
@@ -41,7 +37,5 @@
 #define HTTP_TIMEOUT_MS             8000
 
 // --- TLS ------------------------------------------------------------------------------------
-// By default HTTPS/WSS are encrypted but certificates are NOT verified. To verify them, define the
-// root CA(s) in rf_config.h, e.g.:
-//   #define SUPABASE_ROOT_CA "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
-//   #define API_ROOT_CA      "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+// By default HTTPS/WSS are encrypted but certificates are NOT verified. To verify them, define
+// SUPABASE_ROOT_CA and/or API_ROOT_CA (PEM strings) via build_flags or a local header.

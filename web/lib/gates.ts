@@ -1,7 +1,14 @@
 import 'server-only';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { sha256Hex } from '@/lib/crypto';
-import { DEBOUNCE_SECONDS, formatTimeAgo, type EventStatus, type GateRole } from '@/lib/utils';
+import {
+  DEBOUNCE_SECONDS,
+  formatTimeAgo,
+  RF_LEARN_TIMEOUT_MS,
+  type EventStatus,
+  type GateRole,
+  type RfLearnStatus,
+} from '@/lib/utils';
 
 /*
  * Server-side data access. Every function here uses the service-role client, so callers MUST have
@@ -187,13 +194,15 @@ export type GateDeviceStatus = {
   label: string;
   /** Expiry of a pairing code that is still valid, else null. */
   pairingExpiresAt: string | null;
+  /** The device reported a learned remote code (the code itself never leaves the device). */
+  rf: { learnedAt: string; bits: number | null; protocol: number | null } | null;
 };
 
 export async function getGateDeviceStatus(gateId: string): Promise<GateDeviceStatus> {
   const admin = createAdminClient();
   const { data, error } = await admin
     .from('gates')
-    .select('device_secret_hash, last_seen_at, pairing_expires_at')
+    .select('device_secret_hash, last_seen_at, pairing_expires_at, rf_learned_at, rf_bits, rf_protocol')
     .eq('id', gateId)
     .maybeSingle();
   if (error) throw new Error(`device status lookup failed: ${error.message}`);
@@ -208,7 +217,10 @@ export async function getGateDeviceStatus(gateId: string): Promise<GateDeviceSta
     : paired
       ? 'No device activity yet'
       : 'Not paired yet';
-  return { paired, lastSeenAt, label, pairingExpiresAt };
+  const rf = data?.rf_learned_at
+    ? { learnedAt: data.rf_learned_at as string, bits: data.rf_bits as number | null, protocol: data.rf_protocol as number | null }
+    : null;
+  return { paired, lastSeenAt, label, pairingExpiresAt, rf };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -293,4 +305,61 @@ export async function insertOpenEvent(
   const { data: event, error } = await admin.from('gate_events').insert(row).select('id').single();
   if (error || !event) return { ok: false, error: 'Could not send the open command. Please try again.' };
   return { ok: true, eventId: event.id as string };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote learning sessions
+// ---------------------------------------------------------------------------------------------
+
+export type RfLearnSession = {
+  id: string;
+  status: RfLearnStatus;
+  rfBits: number | null;
+  rfProtocol: number | null;
+  rfCodeHint: string | null;
+};
+
+/** Is a scan already running on this gate? (created < 40 s ago and not finished) */
+export async function hasActiveRfLearnSession(gateId: string): Promise<boolean> {
+  const admin = createAdminClient();
+  const since = new Date(Date.now() - RF_LEARN_TIMEOUT_MS - 10_000).toISOString();
+  const { data, error } = await admin
+    .from('rf_learn_sessions')
+    .select('id')
+    .eq('gate_id', gateId)
+    .in('status', ['pending', 'listening'])
+    .gte('created_at', since)
+    .limit(1);
+  if (error) throw new Error(`learn session lookup failed: ${error.message}`);
+  return (data ?? []).length > 0;
+}
+
+/** Authoritative session state for the UI (broadcasts only hint that it changed). */
+export async function getRfLearnSession(gateId: string, sessionId: string): Promise<RfLearnSession | null> {
+  const admin = createAdminClient();
+  const { data, error } = await admin
+    .from('rf_learn_sessions')
+    .select('id, status, rf_bits, rf_protocol, rf_code_hint, created_at, claimed_at')
+    .eq('id', sessionId)
+    .eq('gate_id', gateId)
+    .maybeSingle();
+  if (error) throw new Error(`learn session lookup failed: ${error.message}`);
+  if (!data) return null;
+
+  const now = Date.now();
+  let status = data.status as RfLearnStatus | 'expired';
+  if (status === 'expired') status = 'no_response';
+  // The device claims within a second when online; give it 12 s before calling it unreachable.
+  if (status === 'pending' && now - new Date(data.created_at as string).getTime() > 12_000) status = 'no_response';
+  // A device that rebooted mid-scan never reports: stop waiting a little after its window.
+  if (status === 'listening' && now - new Date((data.claimed_at ?? data.created_at) as string).getTime() > RF_LEARN_TIMEOUT_MS + 10_000) {
+    status = 'timeout';
+  }
+  return {
+    id: data.id as string,
+    status,
+    rfBits: (data.rf_bits as number | null) ?? null,
+    rfProtocol: (data.rf_protocol as number | null) ?? null,
+    rfCodeHint: (data.rf_code_hint as string | null) ?? null,
+  };
 }

@@ -1,4 +1,4 @@
-// MySmartGate — ESP32 + CC1101 gate controller
+// MySmartGate — ESP32 + FS1000A / MX-RM-5V (433 MHz) gate controller
 //
 // No credentials are compiled in. Boot:
 //   - NVS has no Wi-Fi/gate credentials -> setup mode: open AP "MySmartGate-Setup" + captive portal
@@ -12,6 +12,9 @@
 //            realtime:gate-device:<gate_id>   -> Broadcast "open_request" from a DB trigger
 //       4. On open_request: local freshness check -> claim via device_claim_event RPC (checks the
 //          device secret, status and age on DB time) -> pulse RF only if the claim says "executed".
+//       5. On learn_rf_start: claim the learn session (device_claim_rf_learn), listen on the receiver
+//          for up to 30 s, store the code in NVS, report via device_finish_rf_learn and broadcast
+//          learn_rf_result. Without a learned code the device still goes online (learn from the app).
 //   - Holding BOOT (GPIO 0) for 5 s at any time wipes NVS and reboots into setup mode.
 //
 // Everything runs from loop() without blocking waits, except short HTTPS calls and the RF burst.
@@ -22,19 +25,13 @@
 #include <HTTPClient.h>
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
-#include <ELECHOUSE_CC1101_SRC_DRV.h>
-#include <RCSwitch.h>
 #include <time.h>
 
 #include "config.h"
 #include "device_store.h"
 #include "setup_portal.h"
 
-#if __has_include("rf_config.h")
-#include "rf_config.h"
-#else
-#error "Missing include/rf_config.h: copy include/rf_config.example.h to include/rf_config.h and set your remote's code."
-#endif
+#include "rf.h"
 
 #ifndef FIRMWARE_VERSION
 #define FIRMWARE_VERSION "dev"
@@ -49,7 +46,6 @@ static bool setupMode = false;
 static String supabaseHost;
 
 static WebSocketsClient ws;
-static RCSwitch rf;
 
 static String PRESENCE_TOPIC;
 static String DEVICE_TOPIC;
@@ -73,7 +69,10 @@ static unsigned long lastHeartbeatSent = 0;
 static String pendingHeartbeatRef;
 static uint8_t missedHeartbeats = 0;
 
-static bool rfReady = false;
+// Remote learning requested over Realtime (session id), handled from loop().
+static String pendingLearnSession;
+static String activeLearnSession;
+static unsigned long learnUntil = 0;
 
 // Small queue between the WebSocket callback and loop(), plus de-duplication of recent ids.
 struct OpenRequest {
@@ -130,44 +129,8 @@ static void blink(uint8_t times, uint16_t ms = 60) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// RF (CC1101 + RCSwitch)
+// RF: see rf.cpp (FS1000A TX on GPIO 4, MX-RM-5V RX on GPIO 27, RCSwitch)
 // ---------------------------------------------------------------------------------------------
-
-static void rfSetup() {
-  ELECHOUSE_cc1101.setSpiPin(PIN_CC1101_SCK, PIN_CC1101_MISO, PIN_CC1101_MOSI, PIN_CC1101_CSN);
-  if (!ELECHOUSE_cc1101.getCC1101()) {
-    Serial.println("[rf] CC1101 not detected - check wiring/3V3. RF disabled.");
-    rfReady = false;
-    return;
-  }
-  ELECHOUSE_cc1101.Init();
-  ELECHOUSE_cc1101.setCCMode(0);        // asynchronous serial mode: GDO0 drives the carrier
-  ELECHOUSE_cc1101.setModulation(2);    // ASK/OOK
-  ELECHOUSE_cc1101.setMHZ(RF_FREQUENCY);
-  ELECHOUSE_cc1101.setPA(CC1101_TX_POWER);
-  ELECHOUSE_cc1101.setSidle();
-
-  rf.enableTransmit(PIN_CC1101_GDO0);
-  rf.setProtocol(RF_PROTOCOL);
-  rf.setPulseLength(RF_PULSE_US);
-  rf.setRepeatTransmit(RF_REPEAT);
-  rfReady = true;
-  Serial.printf("[rf] CC1101 ready at %.2f MHz\n", (double)RF_FREQUENCY);
-}
-
-// One momentary OPEN burst. The gate closes by its own timer.
-static void rfPulseOpen() {
-  if (!rfReady) {
-    Serial.println("[rf] not ready - skipping pulse");
-    return;
-  }
-  digitalWrite(PIN_STATUS_LED, HIGH);
-  ELECHOUSE_cc1101.SetTx();
-  rf.send(RF_CODE, RF_BITS);
-  ELECHOUSE_cc1101.setSidle();
-  digitalWrite(PIN_STATUS_LED, LOW);
-  Serial.println("[rf] OPEN pulse sent");
-}
 
 // ---------------------------------------------------------------------------------------------
 // Supabase RPC: claim the event (pending -> executed) before pulsing
@@ -232,6 +195,11 @@ static void bootCheckinTick() {
   JsonDocument body;
   body["p_gate_id"] = cfg.gateId;
   body["p_device_secret"] = cfg.deviceSecret;
+  body["p_has_rf"] = cfg.hasRf();
+  if (cfg.hasRf()) {
+    body["p_rf_bits"] = cfg.rfBits;
+    body["p_rf_protocol"] = cfg.rfProtocol;
+  }
   String resp;
   int code = callRpc("device_boot_checkin", body, resp);
   if (code == 200) {
@@ -286,10 +254,18 @@ static void processQueue() {
     }
   }
 
+  // Without a learned code there is nothing to send: leave the event unclaimed (the app times out
+  // and shows "Learn remote") instead of reporting an opening that did not happen.
+  if (!cfg.hasRf()) {
+    Serial.println("[open] no remote learned yet - learn it from the app (Gate settings)");
+    blink(2, 200);
+    return;
+  }
+
   String result = claimEvent(req.eventId);
   Serial.printf("[open] claim -> %s\n", result.isEmpty() ? "(error)" : result.c_str());
   if (result == "executed") {
-    rfPulseOpen();
+    Rf::sendOpen(cfg);
   } else {
     blink(3);
   }
@@ -336,7 +312,7 @@ static void trackPresence(Channel &ch) {
   JsonObject meta = payload["payload"].to<JsonObject>();
   meta["status"] = "online";
   meta["fw"] = FIRMWARE_VERSION;
-  meta["rf"] = rfReady;
+  meta["rf"] = cfg.hasRf();
   meta["rssi"] = WiFi.RSSI();
   phxSend(*ch.topic, "presence", payload, nextRef());
   Serial.println("[rt] presence tracked: online");
@@ -405,11 +381,14 @@ static void handleMessage(const uint8_t *data, size_t len) {
 
   if (strcmp(event, "broadcast") == 0 && DEVICE_TOPIC == topic) {
     const char *bEvent = payload["event"] | "";
-    if (strcmp(bEvent, "open_request") != 0) return;
     JsonVariant p = payload["payload"];
     const char *gateId = p["gate_id"] | "";
     if (cfg.gateId != gateId) return;
-    enqueueOpenRequest(String(p["event_id"] | ""), String(p["created_at"] | ""));
+    if (strcmp(bEvent, "open_request") == 0) {
+      enqueueOpenRequest(String(p["event_id"] | ""), String(p["created_at"] | ""));
+    } else if (strcmp(bEvent, "learn_rf_start") == 0) {
+      pendingLearnSession = String(p["session_id"] | "");  // claimed and started from loop()
+    }
     return;
   }
 
@@ -478,6 +457,85 @@ static void realtimeTick() {
 
   for (auto &ch : channels) {
     if (!ch.joined && now - ch.lastJoinAttempt >= CHANNEL_REJOIN_MS) joinChannel(ch);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote learning (learn_rf_start -> claim -> listen <= 30 s -> NVS -> report + learn_rf_result)
+// ---------------------------------------------------------------------------------------------
+
+static void broadcastLearnResult(const String &sessionId, const char *status, const RfCapture *cap) {
+  JsonDocument payload;
+  payload["type"] = "broadcast";
+  payload["event"] = "learn_rf_result";
+  JsonObject p = payload["payload"].to<JsonObject>();
+  p["session_id"] = sessionId;
+  p["gate_id"] = cfg.gateId;
+  p["status"] = status;
+  if (cap) {
+    // The full code is a replayable credential: the public channel only gets a hint.
+    p["rf_code_hint"] = Rf::codeHint(cap->code);
+    p["rf_bits"] = cap->bits;
+    p["rf_protocol"] = cap->protocol;
+  }
+  if (wsConnected) phxSend(DEVICE_TOPIC, "broadcast", payload, nextRef());
+}
+
+static void finishLearn(const char *status, const RfCapture *cap) {
+  Rf::stopLearn();
+  JsonDocument body;
+  body["p_gate_id"] = cfg.gateId;
+  body["p_device_secret"] = cfg.deviceSecret;
+  body["p_session_id"] = activeLearnSession;
+  body["p_status"] = status;
+  if (cap) {
+    body["p_rf_bits"] = cap->bits;
+    body["p_rf_protocol"] = cap->protocol;
+    body["p_rf_code_hint"] = Rf::codeHint(cap->code);
+  }
+  String resp;
+  int code = callRpc("device_finish_rf_learn", body, resp);
+  Serial.printf("[learn] %s reported (HTTP %d %s)\n", status, code, resp.c_str());
+  broadcastLearnResult(activeLearnSession, status, cap);
+  activeLearnSession = "";
+}
+
+static void learnTick() {
+  // A new request: claim it first, so only a session the server created can start learning.
+  if (pendingLearnSession.length() && !Rf::learning()) {
+    String sessionId = pendingLearnSession;
+    pendingLearnSession = "";
+    JsonDocument body;
+    body["p_gate_id"] = cfg.gateId;
+    body["p_device_secret"] = cfg.deviceSecret;
+    body["p_session_id"] = sessionId;
+    String resp;
+    int code = callRpc("device_claim_rf_learn", body, resp);
+    Serial.printf("[learn] claim %s -> HTTP %d %s\n", sessionId.c_str(), code, resp.c_str());
+    if (code != 200 || resp != "listening") return;
+    activeLearnSession = sessionId;
+    learnUntil = millis() + RF_LEARN_TIMEOUT_MS;
+    Rf::startLearn();
+    return;
+  }
+  if (!Rf::learning()) return;
+
+  digitalWrite(PIN_STATUS_LED, (millis() / 150) % 2);  // fast blink while listening
+  RfCapture cap;
+  if (Rf::pollLearn(cap)) {
+    digitalWrite(PIN_STATUS_LED, LOW);
+    cfg.rfCode = cap.code;
+    cfg.rfBits = cap.bits;
+    cfg.rfProtocol = cap.protocol;
+    cfg.rfPulseUs = cap.pulseUs;
+    bool saved = DeviceStore::saveRf(cfg);
+    Serial.printf("[learn] captured %s, %u bits, protocol %u, %u us (%s)\n", Rf::codeHint(cap.code).c_str(), cap.bits,
+                  cap.protocol, cap.pulseUs, saved ? "saved" : "NVS SAVE FAILED");
+    finishLearn("captured", &cap);
+  } else if ((long)(millis() - learnUntil) >= 0) {
+    digitalWrite(PIN_STATUS_LED, LOW);
+    Serial.println("[learn] no signal within 30 s");
+    finishLearn("timeout", nullptr);
   }
 }
 
@@ -576,7 +634,7 @@ void setup() {
   cfg = DeviceStore::load();
   Serial.printf("\nMySmartGate firmware %s\n", FIRMWARE_VERSION);
 
-  rfSetup();
+  Rf::begin();
 
   if (!cfg.isProvisioned()) {
     enterSetupMode(cfg.hasWifi() ? "This controller is not paired with a gate yet." : "");
@@ -609,5 +667,6 @@ void loop() {
   if (wsStarted) ws.loop();
   realtimeTick();
   processQueue();
+  learnTick();
   delay(1);  // yield to the Wi-Fi stack
 }

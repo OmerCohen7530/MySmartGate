@@ -6,7 +6,15 @@ import { redirect } from 'next/navigation';
 import { createClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { getSessionUser } from '@/lib/auth';
-import { getMembershipRole, insertOpenEvent, redeemInvite } from '@/lib/gates';
+import {
+  getGateDeviceStatus,
+  getMembershipRole,
+  getRfLearnSession,
+  hasActiveRfLearnSession,
+  insertOpenEvent,
+  redeemInvite,
+  type RfLearnSession,
+} from '@/lib/gates';
 import { generateGuestToken, generatePairingCode, sha256Hex } from '@/lib/crypto';
 import {
   canManage,
@@ -291,4 +299,46 @@ export async function revokeGuestPassAction(gateId: string, passId: string): Pro
 
   revalidatePath(`/gates/${gateId}/settings`);
   return { ok: true };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote learning
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Start a 30-second "learn remote" scan. Inserting the session makes a DB trigger broadcast
+ * `learn_rf_start` on gate-device:<gateId>; the device claims the session before it listens.
+ */
+export async function startRfLearnAction(gateId: string): Promise<ActionResult<{ sessionId: string }>> {
+  const auth = await requireManager(gateId);
+  if (auth.error) return auth.error;
+
+  const device = await getGateDeviceStatus(gateId);
+  if (!device.paired) return fail('Pair the ESP32 controller first.');
+  if (await hasActiveRfLearnSession(gateId)) return fail('A remote scan is already running. Wait for it to finish.');
+
+  const admin = createAdminClient();
+  const { data, error } = await admin
+    .from('rf_learn_sessions')
+    .insert({ gate_id: gateId, created_by: auth.user.id })
+    .select('id')
+    .single();
+  if (error || !data) return fail('Could not start the scan. Please try again.');
+  return { ok: true, sessionId: data.id as string };
+}
+
+export async function getRfLearnSessionAction(
+  gateId: string,
+  sessionId: string,
+): Promise<ActionResult<{ session: RfLearnSession }>> {
+  const auth = await requireManager(gateId);
+  if (auth.error) return auth.error;
+  if (!isUuid(sessionId)) return fail('Unknown scan.');
+  const session = await getRfLearnSession(gateId, sessionId);
+  if (!session) return fail('Unknown scan.');
+  if (session.status === 'captured') {
+    revalidatePath('/');
+    revalidatePath(`/gates/${gateId}/settings`);
+  }
+  return { ok: true, session };
 }

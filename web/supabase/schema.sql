@@ -17,6 +17,9 @@ CREATE TABLE public.gates (
   pairing_code_hash TEXT,             -- SHA-256 hex of the live 6-digit pairing code (unique when set)
   pairing_expires_at TIMESTAMPTZ,
   last_seen_at TIMESTAMPTZ,           -- device boot check-in / last executed open
+  rf_learned_at TIMESTAMPTZ,          -- device holds a learned remote (the code itself stays on the device)
+  rf_bits INTEGER,
+  rf_protocol INTEGER,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -64,5 +67,18 @@ CREATE TABLE public.gate_events (
   executed_at TIMESTAMPTZ
 );
 
--- Device RPCs, the broadcast trigger, pairing (device_pair + device_pair_attempts) and the
--- constraints/indexes above live in migrations/001_device_rpc.sql and 002_pairing_and_guest_passes.sql.
+CREATE TABLE public.rf_learn_sessions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  gate_id UUID NOT NULL REFERENCES public.gates(id) ON DELETE CASCADE,
+  created_by UUID NOT NULL REFERENCES auth.users(id),
+  status TEXT NOT NULL DEFAULT 'pending',  -- pending | listening | captured | timeout | expired
+  rf_bits INTEGER,
+  rf_protocol INTEGER,
+  rf_code_hint TEXT,                  -- e.g. "…4567", never the full code
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  claimed_at TIMESTAMPTZ,
+  finished_at TIMESTAMPTZ
+);
+
+-- Device RPCs, the broadcast triggers, pairing (device_pair + device_pair_attempts) and the
+-- constraints/indexes above live in migrations/001_device_rpc.sql, 002_pairing_and_guest_passes.sql and 003_rf_learning.sql.

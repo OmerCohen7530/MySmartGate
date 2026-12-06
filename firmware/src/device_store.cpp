@@ -13,6 +13,18 @@ static const char *K_GATE_ID = "gate_id";
 static const char *K_SECRET = "device_secret";
 static const char *K_SB_URL = "supabase_url";
 static const char *K_SB_KEY = "supabase_key";  // supabase_anon_key
+static const char *K_RF_CODE = "rf_code";
+static const char *K_RF_BITS = "rf_bits";
+static const char *K_RF_PROTO = "rf_proto";
+static const char *K_RF_PULSE = "rf_pulse";
+
+static bool putRf(Preferences &p, const DeviceConfig &c) {
+  bool ok = p.putUInt(K_RF_CODE, c.rfCode) > 0;
+  ok &= p.putUShort(K_RF_BITS, c.rfBits) > 0;
+  ok &= p.putUShort(K_RF_PROTO, c.rfProtocol) > 0;
+  ok &= p.putUShort(K_RF_PULSE, c.rfPulseUs) > 0;
+  return ok;
+}
 
 String DeviceConfig::supabaseHost() const {
   String h = supabaseUrl;
@@ -39,6 +51,10 @@ DeviceConfig load() {
   c.deviceSecret = p.getString(K_SECRET, "");
   c.supabaseUrl = p.getString(K_SB_URL, "");
   c.supabaseAnonKey = p.getString(K_SB_KEY, "");
+  c.rfCode = p.getUInt(K_RF_CODE, 0);
+  c.rfBits = p.getUShort(K_RF_BITS, 0);
+  c.rfProtocol = p.getUShort(K_RF_PROTO, 1);
+  c.rfPulseUs = p.getUShort(K_RF_PULSE, 350);
   p.end();
   if (c.apiBaseUrl.isEmpty()) c.apiBaseUrl = DEFAULT_API_BASE_URL;
   return c;
@@ -55,6 +71,15 @@ bool save(const DeviceConfig &c) {
   ok &= p.putString(K_SECRET, c.deviceSecret) == c.deviceSecret.length();
   ok &= p.putString(K_SB_URL, c.supabaseUrl) == c.supabaseUrl.length();
   ok &= p.putString(K_SB_KEY, c.supabaseAnonKey) == c.supabaseAnonKey.length();
+  ok &= putRf(p, c);
+  p.end();
+  return ok;
+}
+
+bool saveRf(const DeviceConfig &c) {
+  Preferences p;
+  if (!p.begin(NS, false)) return false;
+  bool ok = putRf(p, c);
   p.end();
   return ok;
 }

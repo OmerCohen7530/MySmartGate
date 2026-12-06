@@ -61,7 +61,5 @@ jobs:
           key: pio-${{ runner.os }}-${{ hashFiles('firmware/platformio.ini') }}
       - name: Install PlatformIO
         run: pip install --upgrade platformio
-      - name: Use the RF code template
-        run: cp include/rf_config.example.h include/rf_config.h
       - name: Build
         run: pio run

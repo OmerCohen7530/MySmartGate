@@ -181,3 +181,16 @@ export function normalizeGuestLabel(raw: unknown): string | null {
   const label = raw.replace(/\s+/g, ' ').trim();
   return label.length >= 1 && label.length <= 40 ? label : null;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Remote learning
+// ---------------------------------------------------------------------------------------------
+
+/** How long the device listens for the remote (firmware RF_LEARN_TIMEOUT_MS). */
+export const RF_LEARN_TIMEOUT_MS = 30_000;
+
+/**
+ * Status the learn UI shows. Stored: pending | listening | captured | timeout | expired.
+ * Derived: no_response (device never claimed the session), and timeout for a stuck listener.
+ */
+export type RfLearnStatus = 'pending' | 'listening' | 'captured' | 'timeout' | 'no_response';

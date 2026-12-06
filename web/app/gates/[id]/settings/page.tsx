@@ -2,12 +2,13 @@ import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
-import { ArrowLeft, ShieldCheck, Ticket } from 'lucide-react';
+import { ArrowLeft, RadioTower, ShieldCheck, Ticket } from 'lucide-react';
 import { requireUser } from '@/lib/auth';
 import { getGateDeviceStatus, getGateMembers, getGateName, getMembershipRole, listActiveGuestPasses } from '@/lib/gates';
 import { canManage, formatDateTime, formatPhoneForDisplay, isUuid } from '@/lib/utils';
 import { Card, iconButtonClass, PageLoading, RoleBadge } from '@/app/_components/ui';
 import { GuestPassCreator } from '@/app/_components/guest-pass-creator';
+import { RfLearnButton } from '@/app/_components/rf-learn';
 import { AddMemberForm, InviteLinkGenerator, PairDeviceCard, RemoveMemberButton, RevokeGuestPassButton } from './settings-client';
 
 export const metadata: Metadata = { title: 'Gate settings · MySmartGate' };
@@ -125,6 +126,29 @@ async function Settings({ params }: { params: PageProps<'/gates/[id]/settings'>[
         statusLabel={device.label}
         pendingExpiresAt={device.pairingExpiresAt}
       />
+
+      <Card className="space-y-4">
+        <h2 className="flex items-center gap-2 font-semibold">
+          <RadioTower className="h-5 w-5 text-emerald-400" aria-hidden /> Remote control
+        </h2>
+        {device.rf ? (
+          <p className="text-sm text-white/50">
+            <span className="font-medium text-white/80">Learned {formatDateTime(device.rf.learnedAt)}</span>
+            {device.rf.bits ? ` · ${device.rf.bits}-bit, protocol ${device.rf.protocol ?? '?'}` : ''}. Learn again if you
+            replaced the remote or the gate receiver.
+          </p>
+        ) : (
+          <p className="text-sm text-white/50">
+            <span className="font-medium text-amber-300">No remote learned yet.</span> The controller copies the signal
+            of your existing gate remote with its 433 MHz receiver.
+          </p>
+        )}
+        {device.paired ? (
+          <RfLearnButton gateId={gateId} gateName={gateName} label={device.rf ? 'Replace remote control' : 'Start remote scan'} />
+        ) : (
+          <p className="text-xs text-white/40">Pair the ESP32 controller first (above).</p>
+        )}
+      </Card>
     </div>
   );
 }

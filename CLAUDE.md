@@ -1,11 +1,11 @@
 # MySmartGate — project memory
 
-Cloud IoT gate controller. A phone (PWA) asks the cloud to open a gate; an ESP32 + CC1101 at the gate
+Cloud IoT gate controller. A phone (PWA) asks the cloud to open a gate; an ESP32 with a 433 MHz FS1000A transmitter (+ MX-RM-5V receiver for learning the remote) at the gate
 receives the request over Supabase Realtime and sends one 433 MHz RF "open" pulse.
 
 ```
 web/        Next.js 16 App Router + TypeScript + Tailwind v4 + Supabase (auth, Postgres, Realtime)
-firmware/   ESP32 + CC1101 (PlatformIO, Arduino framework)
+firmware/   ESP32 + FS1000A TX + MX-RM-5V RX, RCSwitch (PlatformIO, Arduino framework)
 ```
 
 ## Build / run
@@ -58,7 +58,7 @@ Read `web/node_modules/next/dist/docs/` before using a Next API — it differs f
 | Topic                    | Who joins             | What                                                          |
 |--------------------------|-----------------------|---------------------------------------------------------------|
 | `gate-presence:<gateId>` | device + dashboards   | Presence. Device tracks key `device` with `{status:"online"}`. Dashboards only listen. |
-| `gate-device:<gateId>`   | device                | Broadcast `open_request` `{event_id, gate_id, created_at}` sent by a DB trigger on every pending insert. |
+| `gate-device:<gateId>`   | device (+ settings UI while learning) | Broadcast `open_request` `{event_id, gate_id, created_at}` (DB trigger on pending `gate_events`); `learn_rf_start` `{session_id, gate_id, timeout_ms}` (DB trigger on `rf_learn_sessions` insert); `learn_rf_result` `{session_id, gate_id, status, rf_code_hint, rf_bits, rf_protocol}` sent by the device. The UI treats `learn_rf_result` only as a nudge and reads the result from the DB. |
 | postgres_changes `gate_events` | dashboards (authenticated) | `id=eq.<eventId>` for the button; `gate_id=eq.<gateId>` to refresh the audit log. |
 
 Why the device does not use `postgres_changes`: it connects with the public anon key, and Realtime
@@ -81,7 +81,9 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
   creator as `owner` in `gate_members`), `supabase_realtime` publication on `gate_events`.
 - Migrations, run once each, in order, in the Supabase SQL editor: `001_device_rpc.sql` (claim RPC +
   broadcast trigger), `002_pairing_and_guest_passes.sql` (hashed secrets, pairing, `device_boot_checkin`,
-  `last_seen_at`, guest passes). Run a migration **before** deploying web code that depends on it.
+  `last_seen_at`, guest passes), `003_rf_learning.sql` (`rf_learn_sessions`, learn RPCs, `gates.rf_*`,
+  `device_boot_checkin(..., p_has_rf, p_rf_bits, p_rf_protocol)`). Run a migration **before** deploying
+  web code that depends on it.
 
 ## Data access conventions (`web/`)
 
@@ -106,8 +108,31 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
 - No credentials compiled in. NVS namespace `mysmartgate` (`src/device_store.cpp`): `wifi_ssid`, `wifi_pass`,
   `api_base_url` (default `https://my-smart-gate.vercel.app`), `gate_id`, `device_secret`, `supabase_url`,
   `supabase_key` (the anon key; NVS keys max 15 chars).
-- Only the RF code is a build-time file: `include/rf_config.h` (git-ignored; template `rf_config.example.h`).
-  Pins/timing in `include/config.h` (GDO0 = GPIO 4, BOOT = GPIO 0).
+  Learned remote: `rf_code`, `rf_bits`, `rf_proto`, `rf_pulse` (`DeviceConfig::hasRf()`; `rfCode == 0` = none).
+  Nothing secret is compiled in; pins/timing in `include/config.h`.
+- Radio (`src/rf.cpp`, RCSwitch for both directions): TX on GPIO 4, RX on GPIO 27 (interrupt, enabled only
+  while learning). Wiring on the 30-pin ESP32 "32D" dev board:
+
+  | Module | Pin | ESP32 |
+  |---|---|---|
+  | FS1000A (TX) | VCC | VIN (5 V, more range) |
+  | | GND | GND |
+  | | DATA | GPIO 4 |
+  | | ANT | 17.3 cm wire (¼ λ at 433.92 MHz) |
+  | MX-RM-5V (RX) | VCC | VIN (5 V) |
+  | | GND | GND |
+  | | DATA (either of the two middle pins) | GPIO 27 **through a divider**: DATA–1 kΩ–GPIO 27–2 kΩ–GND |
+  | Board | BOOT button | GPIO 0 (hold 5 s = factory reset) |
+
+  The MX-RM-5V outputs 5 V logic; ESP32 GPIOs are 3.3 V only, so never wire its DATA straight to GPIO 27.
+- Remote learning, two ways: (a) setup portal "Learn remote" (optional, saved to NVS with the form);
+  (b) from the app after pairing: `learn_rf_start` → `device_claim_rf_learn` RPC (must say `listening`) →
+  RX up to 30 s → first code decoded twice in a row with ≥ 12 bits → `DeviceStore::saveRf` →
+  `device_finish_rf_learn` (`captured`/`timeout`) → broadcast `learn_rf_result`. The full code never leaves
+  the device: DB and broadcasts get only bits, protocol and a hint (`…4567`).
+- A paired device without a learned remote still goes online, but does not claim open requests (the app
+  shows a "Teach the controller your remote" banner from `gates.rf_learned_at`, which boot check-ins
+  keep in sync via `p_has_rf`).
 - Setup mode (`src/setup_portal.cpp`): no credentials in NVS, or no Wi-Fi within 20 s of boot → open AP
   `MySmartGate-Setup`, DNS `*` → 192.168.4.1, form (Wi-Fi with scan list, 6-digit code, server URL) →
   join Wi-Fi → `POST <server>/api/device/pair` → save NVS → reboot. A paired device can change only its
@@ -116,7 +141,8 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
 - Normal mode: non-blocking loop, Wi-Fi backoff, `device_boot_checkin` once per boot, Realtime WSS (Phoenix
   vsn 1.0.0) with 25 s heartbeat, joins both topics above, re-joins on reconnect.
 - Open flow: broadcast `open_request` → local freshness check (if NTP synced) → `device_claim_event` RPC
-  → on `"executed"` pulse the CC1101 with the configured fixed code (RCSwitch over GDO0).
+  → on `"executed"` send the learned fixed code on the FS1000A (RCSwitch, 12 repeats).
 - Rolling-code remotes cannot be replayed; this design assumes a fixed-code receiver.
 - `scripts/esp32-sim.mjs` mirrors the device protocol (`--pair <code>` → `.sim-nvs.json`, git-ignored;
-  no args → check-in, presence, claim + simulated RF log). Keep it in step with the firmware.
+  no args → check-in, presence, claim + simulated RF log, answers `learn_rf_start` with a random 24-bit
+  code after 2 s). Keep it in step with the firmware.

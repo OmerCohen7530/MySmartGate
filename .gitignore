@@ -19,7 +19,7 @@ build/
 # OS files
 .DS_Store
 
-# Firmware RF code (template: firmware/include/rf_config.example.h)
+# Legacy firmware credential files (credentials now live in NVS)
 firmware/include/rf_config.h
 firmware/include/secrets.h
 

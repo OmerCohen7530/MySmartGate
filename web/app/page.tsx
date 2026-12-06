@@ -1,6 +1,6 @@
 import { Suspense } from 'react';
 import Link from 'next/link';
-import { Cpu, History, Plus, Settings, Ticket } from 'lucide-react';
+import { Cpu, History, Plus, RadioTower, Settings, Ticket } from 'lucide-react';
 import { requireUser } from '@/lib/auth';
 import { getGateDeviceStatus, getRecentEvents, listUserGates, type GateDeviceStatus, type GateEventRow } from '@/lib/gates';
 import { canManage, cn, formatDateTime, type EventStatus } from '@/lib/utils';
@@ -10,6 +10,7 @@ import { PresenceBadge } from './_components/presence-badge';
 import { LiveEventsRefresher } from './_components/live-events-refresher';
 import { SignOutButton } from './_components/sign-out-button';
 import { GuestPassCreator } from './_components/guest-pass-creator';
+import { RfLearnButton } from './_components/rf-learn';
 
 export default function HomePage({ searchParams }: PageProps<'/'>) {
   return (
@@ -83,6 +84,24 @@ async function Dashboard({ searchParams }: { searchParams: PageProps<'/'>['searc
         </div>
         <PresenceBadge gateId={gate.id} />
       </div>
+
+      {device.paired && !device.rf && (
+        <div className="mt-3 rounded-2xl border border-amber-400/30 bg-amber-400/5 p-4">
+          <p className="flex items-center gap-2 font-semibold text-amber-200">
+            <RadioTower className="h-5 w-5" aria-hidden /> Teach the controller your remote
+          </p>
+          <p className="mt-1 text-sm text-white/50">
+            {manager
+              ? 'The controller is paired but does not know your gate remote yet. It takes 30 seconds.'
+              : 'The controller does not know the gate remote yet. Ask the gate owner or an admin to set it up.'}
+          </p>
+          {manager && (
+            <div className="mt-3">
+              <RfLearnButton gateId={gate.id} gateName={gate.name} label="Learn remote control" />
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="flex flex-1 items-center justify-center py-8">
         <OpenGateButton key={gate.id} gateId={gate.id} gateName={gate.name} />

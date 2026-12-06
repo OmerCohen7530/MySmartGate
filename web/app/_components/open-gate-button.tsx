@@ -30,7 +30,18 @@ const GUEST_POLL_MS = 1_000;
  * confirmation is polled through guestEventStatusAction: an anonymous visitor cannot subscribe to
  * gate_events, which RLS keeps to gate members.
  */
-export function OpenGateButton({ gateId, gateName, guestToken }: { gateId: string; gateName: string; guestToken?: string }) {
+export function OpenGateButton({
+  gateId,
+  gateName,
+  guestToken,
+  compact = false,
+}: {
+  gateId: string;
+  gateName: string;
+  guestToken?: string;
+  /** Smaller button, e.g. "Test Open Gate" after learning a remote. */
+  compact?: boolean;
+}) {
   const router = useRouter();
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null);
@@ -146,8 +157,9 @@ export function OpenGateButton({ gateId, gateName, guestToken }: { gateId: strin
           disabled={sending}
           aria-label={`Open ${gateName}`}
           className={cn(
-            'relative flex h-60 w-60 select-none flex-col items-center justify-center gap-3 rounded-full border-4',
-            'text-2xl font-extrabold tracking-wide shadow-2xl transition-all duration-300 active:scale-95',
+            'relative flex select-none flex-col items-center justify-center rounded-full border-4',
+            'font-extrabold tracking-wide shadow-2xl transition-all duration-300 active:scale-95',
+            compact ? 'h-36 w-36 gap-1.5 text-base' : 'h-60 w-60 gap-3 text-2xl',
             'focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-emerald-300/50',
             phase.kind === 'idle' && 'border-emerald-300/40 bg-gradient-to-b from-emerald-400 to-emerald-600 text-black shadow-emerald-500/30',
             sending && 'cursor-wait border-emerald-300/30 bg-emerald-900/60 text-emerald-200',
@@ -156,15 +168,15 @@ export function OpenGateButton({ gateId, gateName, guestToken }: { gateId: strin
           )}
         >
           {sending ? (
-            <span className="h-14 w-14 animate-spin rounded-full border-4 border-emerald-200/20 border-t-emerald-200" aria-hidden />
+            <span className={cn('animate-spin rounded-full border-4 border-emerald-200/20 border-t-emerald-200', compact ? 'h-9 w-9' : 'h-14 w-14')} aria-hidden />
           ) : opened ? (
-            <CircleCheck className="h-16 w-16" aria-hidden />
+            <CircleCheck className={compact ? 'h-10 w-10' : 'h-16 w-16'} aria-hidden />
           ) : warn ? (
-            <TriangleAlert className="h-16 w-16" aria-hidden />
+            <TriangleAlert className={compact ? 'h-10 w-10' : 'h-16 w-16'} aria-hidden />
           ) : (
-            <DoorOpen className="h-16 w-16" aria-hidden />
+            <DoorOpen className={compact ? 'h-10 w-10' : 'h-16 w-16'} aria-hidden />
           )}
-          <span>{sending ? 'Sending…' : opened ? 'Opened!' : warn ? 'Try again' : 'OPEN GATE'}</span>
+          <span>{sending ? 'Sending…' : opened ? 'Opened!' : warn ? 'Try again' : compact ? 'TEST OPEN' : 'OPEN GATE'}</span>
         </button>
       </div>
 
