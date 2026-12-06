@@ -24,6 +24,19 @@ Read `web/node_modules/next/dist/docs/` before using a Next API — it differs f
   (build error otherwise). Pattern used everywhere: the page is a static shell, and an async child
   component inside `<Suspense>` does the request-time work.
 
+## Database migrations & production deploys (project skills)
+
+- `.claude/skills/supabase-migrate` — any change under `web/supabase/migrations/` or to tables, columns,
+  RLS, triggers or RPCs: new numbered idempotent file → `supabase db push --remote` from `web/` (CLI 3.x:
+  `--remote` targets the live project, `--yes` for hosted changes) → verify on the live DB.
+- `.claude/skills/deploy-prod` — shipping web changes: checks (typegen + tsc, lint, test, build) →
+  pending migrations first → `git push origin main` (Vercel Git integration, Root Directory `web`,
+  deploys production on every push) → `vercel inspect --wait` until Ready → smoke test the live URL.
+- Order is always **database first, then code**: a push to `main` is a production deploy.
+- CLIs: `supabase` (Homebrew) linked to `bjzypgpsuqpvcftvhgfp` (`web/supabase/.temp/`), `vercel` (npm -g)
+  linked to `my-smart-gate` (`web/.vercel/`). Both git-ignored. Expired login → the user runs
+  `supabase login` / `vercel login` in their own terminal.
+
 ## Product rules (do not break)
 
 1. **Open-only.** The gate only gets a momentary OPEN pulse; it closes on its own timer. No close/stop,
@@ -79,7 +92,8 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
 - `device_pair_attempts(id, client, success, created_at)` — RLS on, no policies (pairing throttle)
 - Live on the remote DB (not in `schema.sql`): RLS policies, trigger `on_gate_created` (adds the
   creator as `owner` in `gate_members`), `supabase_realtime` publication on `gate_events`.
-- Migrations, run once each, in order, in the Supabase SQL editor: `001_device_rpc.sql` (claim RPC +
+- Migrations (applied with the Supabase CLI, tracked in `supabase_migrations`; see the skills above):
+  `001_device_rpc.sql` (claim RPC +
   broadcast trigger), `002_pairing_and_guest_passes.sql` (hashed secrets, pairing, `device_boot_checkin`,
   `last_seen_at`, guest passes), `003_rf_learning.sql` (`rf_learn_sessions`, learn RPCs, `gates.rf_*`,
   `device_boot_checkin(..., p_has_rf, p_rf_bits, p_rf_protocol)`). Run a migration **before** deploying
