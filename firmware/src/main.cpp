@@ -119,6 +119,17 @@ static time_t parseIsoUtc(const String &iso) {
   return epoch;
 }
 
+// After an OPEN burst the blue LED (D2, GPIO 2) stays lit for 2 s, so the bench shows that the
+// controller really transmitted. Non-blocking: ledTick() switches it off.
+static unsigned long openLedUntil = 0;
+
+static void ledTick() {
+  if (openLedUntil && (long)(millis() - openLedUntil) >= 0) {
+    openLedUntil = 0;
+    if (!Rf::learning()) digitalWrite(PIN_STATUS_LED, LOW);
+  }
+}
+
 static void blink(uint8_t times, uint16_t ms = 60) {
   for (uint8_t i = 0; i < times; i++) {
     digitalWrite(PIN_STATUS_LED, HIGH);
@@ -265,7 +276,10 @@ static void processQueue() {
   String result = claimEvent(req.eventId);
   Serial.printf("[open] claim -> %s\n", result.isEmpty() ? "(error)" : result.c_str());
   if (result == "executed") {
-    Rf::sendOpen(cfg);
+    if (Rf::sendOpen(cfg)) {
+      digitalWrite(PIN_STATUS_LED, HIGH);
+      openLedUntil = millis() + 2000;
+    }
   } else {
     blink(3);
   }
@@ -762,5 +776,6 @@ void loop() {
   realtimeTick();
   processQueue();
   learnTick();
+  ledTick();
   delay(1);  // yield to the Wi-Fi stack
 }

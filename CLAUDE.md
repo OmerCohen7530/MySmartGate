@@ -194,7 +194,8 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
 - Normal mode: non-blocking loop, Wi-Fi backoff, `device_boot_checkin` once per boot, Realtime WSS (Phoenix
   vsn 1.0.0) with 25 s heartbeat, joins both topics above, re-joins on reconnect.
 - Open flow: broadcast `open_request` → local freshness check (if NTP synced) → `device_claim_event` RPC
-  → on `"executed"` send the learned fixed code on the FS1000A (RCSwitch, 12 repeats).
+  → on `"executed"` send the learned fixed code on the FS1000A (RCSwitch, 12 repeats). The blue on-board LED (D2,
+  GPIO 2) then stays lit for 2 s, so you can see the controller transmitted.
 - Rolling-code remotes cannot be replayed; this design assumes a fixed-code receiver.
 - `scripts/esp32-sim.mjs` mirrors the device protocol. `--fresh` (or no `.sim-nvs.json`) → setup mode:
   prompts in the terminal for the 6-digit code → `/api/device/pair` → `.sim-nvs.json` (git-ignored) →
