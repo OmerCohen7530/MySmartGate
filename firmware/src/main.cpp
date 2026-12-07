@@ -129,7 +129,7 @@ static void blink(uint8_t times, uint16_t ms = 60) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// RF: see rf.cpp (FS1000A TX on GPIO 4, MX-RM-5V RX on GPIO 27, RCSwitch)
+// RF: see rf.cpp (FS1000A TX on GPIO 26, MX-RM-5V RX on GPIO 27, RCSwitch)
 // ---------------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------------
@@ -617,6 +617,99 @@ static void factoryResetTick() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Serial bench console (115200, newline-terminated). Lets the radio be tested without a remote:
+//   rftest                         receiver activity + TX->RX loopback (FS1000A heard by MX-RM-5V)
+//   rftx <code> [bits] [proto] [us] send a code on the FS1000A, e.g. to "press" a remote while learning
+//   rfsniff [s]                    print every code the receiver decodes for s seconds (default 10)
+//   status                         firmware, mode, Wi-Fi, learned remote (hint only)
+// ---------------------------------------------------------------------------------------------
+
+static String consoleLine;
+
+static void runCommand(String line) {
+  line.trim();
+  if (!line.length()) return;
+  int sp = line.indexOf(' ');
+  String cmd = sp < 0 ? line : line.substring(0, sp);
+  String args = sp < 0 ? "" : line.substring(sp + 1);
+  long a[4] = {0, 0, 0, 0};
+  int n = 0;
+  while (args.length() && n < 4) {
+    args.trim();
+    int e = args.indexOf(' ');
+    a[n++] = (e < 0 ? args : args.substring(0, e)).toInt();
+    args = e < 0 ? "" : args.substring(e + 1);
+  }
+
+  if (cmd == "rftest") {
+    uint32_t edges = Rf::countRxEdges(1000);
+    Serial.printf("[test] receiver: %u level changes on GPIO %d in 1 s\n", edges, PIN_RF_RX);
+    if (edges == 0) {
+      Serial.println("[test]   -> nothing drives GPIO 27: receiver DATA not connected (or no 5 V on the receiver)");
+    } else {
+      Serial.println("[test]   -> receiver output reaches GPIO 27 (an idle MX-RM-5V outputs constant noise)");
+    }
+    RfCapture got = {0, 0, 0, 0};
+    bool ok = Rf::loopbackTest(got);
+    if (ok) {
+      Serial.printf("[test] loopback OK: sent test code on GPIO %d, received it back (protocol %u, %u us)\n", PIN_RF_TX,
+                    got.protocol, got.pulseUs);
+    } else {
+      Serial.printf("[test] loopback FAILED: test code sent on GPIO %d was not decoded (last: %lu, %u bits)\n",
+                    PIN_RF_TX, (unsigned long)got.code, got.bits);
+      Serial.println("[test]   -> check: transmitter VCC/GND powered, ATAD on D26, receiver DATA on D27");
+    }
+  } else if (cmd == "rftx" && n >= 1) {
+    uint16_t bits = n >= 2 ? a[1] : 24, proto = n >= 3 ? a[2] : 1, us = n >= 4 ? a[3] : 350;
+    // Short bursts with learnTick() in between, like a held remote: learning needs two decodes in
+    // a row and only sees the latest one, which a single blocking 12-frame burst would not give it.
+    for (int r = 0; r < RF_REPEAT / 3; r++) {
+      Rf::sendRaw((uint32_t)a[0], bits, proto, us, 3);
+      if (!setupMode) learnTick();
+      delay(20);
+    }
+    Serial.printf("[test] sent %s (%u bits, protocol %u, %u us) x%d\n", Rf::codeHint((uint32_t)a[0]).c_str(), bits,
+                  proto, us, RF_REPEAT);
+  } else if (cmd == "rfsniff") {
+    uint32_t secs = n >= 1 && a[0] > 0 ? a[0] : 10;
+    Serial.printf("[test] listening %u s - press any 433 MHz remote\n", secs);
+    bool wasOn = Rf::learning();
+    if (!wasOn) Rf::startLearn();
+    unsigned long until = millis() + secs * 1000UL;
+    int seen = 0;
+    while (millis() < until) {
+      RfCapture c;
+      if (Rf::pollAny(c)) {
+        seen++;
+        Serial.printf("[test] decoded %s, %u bits, protocol %u, %u us\n", Rf::codeHint(c.code).c_str(), c.bits,
+                      c.protocol, c.pulseUs);
+      }
+      delay(1);
+    }
+    if (!wasOn) Rf::stopLearn();
+    Serial.printf("[test] sniff done: %d frames decoded\n", seen);
+  } else if (cmd == "status") {
+    Serial.printf("[status] firmware %s, %s, Wi-Fi %s, remote %s\n", FIRMWARE_VERSION,
+                  setupMode ? "setup mode" : "normal mode", WiFi.isConnected() ? WiFi.localIP().toString().c_str() : "down",
+                  cfg.hasRf() ? (Rf::codeHint(cfg.rfCode) + " (" + String(cfg.rfBits) + " bits)").c_str() : "none");
+  } else {
+    Serial.println("[console] commands: rftest | rftx <code> [bits] [proto] [us] | rfsniff [s] | status");
+  }
+}
+
+static void consoleTick() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (consoleLine.length()) runCommand(consoleLine);
+      consoleLine = "";
+    } else if (consoleLine.length() < 80) {
+      consoleLine += c;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Arduino entry points
 // ---------------------------------------------------------------------------------------------
 
@@ -656,6 +749,7 @@ void setup() {
 
 void loop() {
   factoryResetTick();
+  consoleTick();
   if (setupMode) {
     SetupPortal::loop();
     delay(1);

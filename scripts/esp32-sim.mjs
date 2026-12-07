@@ -228,7 +228,7 @@ async function handleOpenRequest(supabase, nvs, payload, seen) {
     log(
       'rf-tx',
       `>>> Transmitting 433MHz code ${nvs.rf_code} (${nvs.rf_bits}-bit, proto ${nvs.rf_protocol}) ` +
-        `on FS1000A GPIO 4, pulse ${nvs.rf_pulse_us} us x${RF_REPEAT}`,
+        `on FS1000A GPIO 26, pulse ${nvs.rf_pulse_us} us x${RF_REPEAT}`,
     );
   }
 }

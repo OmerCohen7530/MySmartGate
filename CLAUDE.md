@@ -158,14 +158,14 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
   `supabase_key` (the anon key; NVS keys max 15 chars).
   Learned remote: `rf_code`, `rf_bits`, `rf_proto`, `rf_pulse` (`DeviceConfig::hasRf()`; `rfCode == 0` = none).
   Nothing secret is compiled in; pins/timing in `include/config.h`.
-- Radio (`src/rf.cpp`, RCSwitch for both directions): TX on GPIO 4, RX on GPIO 27 (interrupt, enabled only
+- Radio (`src/rf.cpp`, RCSwitch for both directions): TX on GPIO 26 (D26), RX on GPIO 27 (D27) (interrupt, enabled only
   while learning). Wiring on the 30-pin ESP32 "32D" dev board:
 
   | Module | Pin | ESP32 |
   |---|---|---|
   | FS1000A (TX) | VCC | VIN (5 V, more range) |
   | | GND | GND |
-  | | DATA | GPIO 4 |
+  | | DATA | GPIO 26 (D26, top pin row, so it stays reachable on a breadboard) |
   | | ANT | 17.3 cm wire (¼ λ at 433.92 MHz) |
   | MX-RM-5V (RX) | VCC | VIN (5 V) |
   | | GND | GND |
@@ -186,6 +186,11 @@ broadcast cannot open the gate because the claim fails. See `web/supabase/migrat
   join Wi-Fi → `POST <server>/api/device/pair` → save NVS → reboot. A paired device can change only its
   Wi-Fi (empty code). Idle portal on a provisioned device reboots after 5 min to retry Wi-Fi.
 - Holding BOOT 5 s at any time clears NVS and reboots into setup mode.
+- Serial bench console (115200, both modes): `rftest` (edges on GPIO 27 with pull-down + TX→RX loopback of a
+  fixed test code), `rftx <code> [bits] [proto] [us]` (send a code, e.g. to "press" a remote during learning),
+  `rfsniff [s]`, `status`. Opening the port from macOS resets the board (DTR/RTS), so open it before a test.
+- The portal lists scanned networks as tap-to-select buttons (iOS' captive sheet ignores `<datalist>`) and
+  pre-fills the code from `http://192.168.4.1/?code=123456` (the app's "Open setup page" link).
 - Normal mode: non-blocking loop, Wi-Fi backoff, `device_boot_checkin` once per boot, Realtime WSS (Phoenix
   vsn 1.0.0) with 25 s heartbeat, joins both topics above, re-joins on reconnect.
 - Open flow: broadcast `open_request` → local freshness check (if NTP synced) → `device_claim_event` RPC

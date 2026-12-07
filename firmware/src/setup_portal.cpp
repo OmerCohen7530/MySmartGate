@@ -1,5 +1,7 @@
 #include "setup_portal.h"
 
+#include <utility>
+
 #include <ArduinoJson.h>
 #include <DNSServer.h>
 #include <HTTPClient.h>
@@ -23,7 +25,9 @@ DeviceConfig pending;  // what the form submitted
 String pendingCode;
 String reasonText;
 String networks[20];
+int networkRssi[20];
 int networkCount = 0;
+String prefillCode;  // from /?code=123456 (link in the app), shown in the form
 
 // Optional "Learn remote" on the portal page. The captured code goes into NVS with the form.
 enum class Learn { Idle, Scanning, Captured, Timeout };
@@ -67,8 +71,23 @@ void scanNetworks() {
     String ssid = WiFi.SSID(i);
     if (ssid.isEmpty()) continue;
     bool dup = false;
-    for (int j = 0; j < networkCount; j++) dup |= networks[j] == ssid;
-    if (!dup) networks[networkCount++] = ssid;
+    for (int j = 0; j < networkCount; j++) {
+      if (networks[j] == ssid) {
+        dup = true;
+        if (WiFi.RSSI(i) > networkRssi[j]) networkRssi[j] = WiFi.RSSI(i);
+      }
+    }
+    if (!dup) {
+      networkRssi[networkCount] = WiFi.RSSI(i);
+      networks[networkCount++] = ssid;
+    }
+  }
+  // Strongest first.
+  for (int i = 1; i < networkCount; i++) {
+    for (int j = i; j > 0 && networkRssi[j] > networkRssi[j - 1]; j--) {
+      std::swap(networks[j], networks[j - 1]);
+      std::swap(networkRssi[j], networkRssi[j - 1]);
+    }
   }
   WiFi.scanDelete();
   Serial.printf("[setup] %d networks found\n", networkCount);
@@ -91,6 +110,8 @@ a{color:#34d399}.box{border:1px solid #2a313b;border-radius:14px;padding:16px;ma
 .radar i:nth-child(2){animation-delay:.8s}.radar i:nth-child(3){animation-delay:1.6s}
 .radar b{position:absolute;inset:38px;border-radius:12px;background:#10b981;display:flex;align-items:center;justify-content:center;font-size:22px}
 @keyframes r{0%{transform:scale(.35);opacity:.9}100%{transform:scale(1);opacity:0}}
+.nets{display:flex;flex-direction:column;gap:6px;margin-top:8px}.nets button{margin:0;min-height:44px;display:flex;justify-content:space-between;align-items:center;padding:0 14px;background:#11151b;color:#e8ecf1;border:1px solid #2a313b;font-size:15px;font-weight:500;text-align:left}
+.nets button.sel{border-color:#34d399;background:#06301f}.nets small{color:#6b7684;font-size:12px}
 .bar{height:6px;border-radius:3px;background:#1f2937;overflow:hidden}.bar span{display:block;height:100%;background:#34d399;transition:width .5s linear}.spin{width:36px;height:36px;border:4px solid #1f2937;border-top-color:#34d399;border-radius:50%;margin:24px auto;animation:s 1s linear infinite}
 @keyframes s{to{transform:rotate(360deg)}}
 </style></head><body><main><h1>MySmartGate setup</h1>)HTML";
@@ -102,21 +123,35 @@ void sendForm(const String &error) {
   if (error.length()) h += "<div class=\"note err\">" + esc(error) + "</div>";
 
   h += F("<form method=\"post\" action=\"/save\" autocomplete=\"off\">");
-  h += F("<label for=\"ssid\">Wi-Fi network</label><input id=\"ssid\" name=\"ssid\" list=\"nets\" required maxlength=\"32\" value=\"");
+  h += F("<label for=\"ssid\">Wi-Fi network</label><input id=\"ssid\" name=\"ssid\" required maxlength=\"32\" placeholder=\"Tap a network below or type its name\" value=\"");
   h += esc(pending.wifiSsid.length() ? pending.wifiSsid : current.wifiSsid);
-  h += F("\"><datalist id=\"nets\">");
-  for (int i = 0; i < networkCount; i++) h += "<option value=\"" + esc(networks[i]) + "\">";
-  h += F("</datalist><div class=\"hint\">Pick from the list or type it. <a href=\"/?rescan=1\">Scan again</a></div>");
+  h += F("\">");
+  // A plain list of buttons: iOS' captive-portal sheet does not show <datalist> suggestions.
+  if (networkCount) {
+    h += F("<div class=\"nets\" id=\"nets\">");
+    for (int i = 0; i < networkCount; i++) {
+      int r = networkRssi[i];
+      const char *sig = r >= -60 ? "Strong" : r >= -72 ? "Good" : "Weak";
+      h += "<button type=\"button\" data-ssid=\"" + esc(networks[i]) + "\">" + esc(networks[i]) + "<small>" + sig + "</small></button>";
+    }
+    h += F("</div>");
+  }
+  h += F("<div class=\"hint\">2.4 GHz networks only. Not listed? Type the name. <a href=\"/?rescan=1\">Scan again</a></div>"
+         "<script>document.querySelectorAll('#nets button').forEach(function(b){b.onclick=function(){"
+         "document.getElementById('ssid').value=b.dataset.ssid;"
+         "document.querySelectorAll('#nets button').forEach(function(x){x.classList.toggle('sel',x===b)});"
+         "document.getElementById('pass').focus()}})</script>");
 
   h += F("<label for=\"pass\">Wi-Fi password</label><input id=\"pass\" name=\"pass\" type=\"password\" maxlength=\"64\">");
   if (current.wifiPass.length()) h += F("<div class=\"hint\">Leave empty to keep the saved password for the same network.</div>");
 
   h += F("<label for=\"code\">6-digit pairing code</label>"
-         "<input id=\"code\" name=\"code\" class=\"code\" inputmode=\"numeric\" placeholder=\"123-456\" maxlength=\"7\"");
-  h += current.isPaired() ? F(">") : F(" required>");
+         "<input id=\"code\" name=\"code\" class=\"code\" inputmode=\"numeric\" placeholder=\"123-456\" maxlength=\"7\" value=\"");
+  h += esc(prefillCode.length() ? prefillCode : pendingCode);
+  h += current.isPaired() ? F("\">") : F("\" required>");
   h += current.isPaired()
            ? F("<div class=\"hint\">Already paired. Leave empty to change only the Wi-Fi.</div>")
-           : F("<div class=\"hint\">In the app: Gate settings &rarr; Pair ESP32 device &rarr; Generate code.</div>");
+           : F("<div class=\"hint\">Copy it in the app before joining this Wi-Fi, then long-press here &rarr; Paste.</div>");
 
   h += F("<label for=\"server\">Server URL</label><input id=\"server\" name=\"server\" type=\"url\" required value=\"");
   h += esc(current.apiBaseUrl.length() ? current.apiBaseUrl : String(DEFAULT_API_BASE_URL));
@@ -176,6 +211,10 @@ void handleRoot() {
   lastActivity = millis();
   if (state == State::Connecting || state == State::Pairing || state == State::Done) return sendProgress();
   if (server.hasArg("rescan")) scanNetworks();
+  if (server.hasArg("code")) {  // link from the app: http://192.168.4.1/?code=123456
+    String c = digitsOnly(server.arg("code"));
+    if (c.length() == 6) prefillCode = c;
+  }
   if (state == State::Error) {  // show the failure once, then back to the plain form
     state = State::Idle;
     return sendForm(message);

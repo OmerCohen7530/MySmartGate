@@ -18,6 +18,7 @@ import {
 import { Countdown } from '@/app/_components/countdown';
 import { Alert, Card, Field, inputClass, primaryButtonClass, secondaryButtonClass, Spinner } from '@/app/_components/ui';
 import { CopyButton } from '@/app/_components/copy-button';
+import { PairingHandoff } from '@/app/_components/pairing-handoff';
 import { cn, formatPairingCode, formatTimeUntil, type GateRole } from '@/lib/utils';
 
 type AssignableRole = Exclude<GateRole, 'owner'>;
@@ -218,6 +219,7 @@ export function PairDeviceCard({
           >
             {formatPairingCode(code.code)}
           </p>
+          <PairingHandoff code={code.code} />
           <p className="text-sm text-white/50">
             Expires in <Countdown until={code.expiresAt} expiredText="0:00 — generate a new one" /> · works once
           </p>

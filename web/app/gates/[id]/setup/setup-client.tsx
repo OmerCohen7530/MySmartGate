@@ -8,6 +8,7 @@ import { Countdown } from '@/app/_components/countdown';
 import { RfLearnButton } from '@/app/_components/rf-learn';
 import { Alert, Card, primaryButtonClass, secondaryButtonClass, Spinner } from '@/app/_components/ui';
 import { cn, formatPairingCode } from '@/lib/utils';
+import { PairingHandoff } from '@/app/_components/pairing-handoff';
 
 const POLL_MS = 2000;
 const STEPS = ['Pair controller', 'Learn remote', 'Done'] as const;
@@ -98,7 +99,7 @@ function PairStep({ gateId, simulated }: { gateId: string; simulated: boolean })
           <li>
             On your phone, join the <span className="font-mono text-white/80">MySmartGate-Setup</span> Wi-Fi.
           </li>
-          <li>Enter your home Wi-Fi and the code below in the page that opens.</li>
+          <li>In the page that opens, tap your home Wi-Fi, type its password and paste the code below.</li>
         </ol>
       )}
 
@@ -111,6 +112,7 @@ function PairStep({ gateId, simulated }: { gateId: string; simulated: boolean })
           >
             {formatPairingCode(code.code)}
           </p>
+          {!simulated && <PairingHandoff code={code.code} />}
           <p className="flex items-center justify-center gap-2 text-sm text-white/60">
             <Spinner className="h-4 w-4" /> Waiting for the controller… code expires in{' '}
             <Countdown until={code.expiresAt} expiredText="0:00" />

@@ -6,9 +6,9 @@
 //  FS1000A (TX)   ESP32                 MX-RM-5V (RX)   ESP32
 //  VCC   -> VIN (5 V)                   VCC   -> VIN (5 V)
 //  GND   -> GND                         GND   -> GND
-//  DATA  -> GPIO 4                      DATA  -> GPIO 27 through a divider: DATA-1k-GPIO27-2k-GND
+//  DATA  -> GPIO 26 (D26)               DATA  -> GPIO 27 through a divider: DATA-1k-GPIO27-2k-GND
 //  ATAD/ANT: 17.3 cm wire               (the receiver outputs 5 V; ESP32 inputs are 3.3 V only)
-#define PIN_RF_TX       4      // FS1000A DATA
+#define PIN_RF_TX       26     // FS1000A DATA (D26: top pin row, free on a breadboard; not a strapping pin)
 #define PIN_RF_RX       27     // MX-RM-5V DATA (via 1k/2k divider)
 #define RF_REPEAT       12     // RCSwitch repeats per OPEN burst
 #define RF_LEARN_TIMEOUT_MS 30000UL

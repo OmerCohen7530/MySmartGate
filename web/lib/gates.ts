@@ -342,18 +342,27 @@ export type RfLearnSession = {
 };
 
 /** Is a scan already running on this gate? (created < 40 s ago and not finished) */
+/** The device claims a scan within about a second when it is online. */
+const RF_LEARN_CLAIM_WINDOW_MS = 12_000;
+
 export async function hasActiveRfLearnSession(gateId: string): Promise<boolean> {
   const admin = createAdminClient();
   const since = new Date(Date.now() - RF_LEARN_TIMEOUT_MS - 10_000).toISOString();
   const { data, error } = await admin
     .from('rf_learn_sessions')
-    .select('id')
+    .select('status, created_at, claimed_at')
     .eq('gate_id', gateId)
     .in('status', ['pending', 'listening'])
-    .gte('created_at', since)
-    .limit(1);
+    .gte('created_at', since);
   if (error) throw new Error(`learn session lookup failed: ${error.message}`);
-  return (data ?? []).length > 0;
+  // Same windows as getRfLearnSession: a scan the device never claimed (offline, rebooting) stops
+  // blocking as soon as the UI reports "did not respond", instead of for the whole 40 s.
+  const now = Date.now();
+  return (data ?? []).some((s) =>
+    s.status === 'pending'
+      ? now - new Date(s.created_at as string).getTime() <= RF_LEARN_CLAIM_WINDOW_MS
+      : now - new Date((s.claimed_at ?? s.created_at) as string).getTime() <= RF_LEARN_TIMEOUT_MS + 10_000,
+  );
 }
 
 /** Authoritative session state for the UI (broadcasts only hint that it changed). */
@@ -372,7 +381,7 @@ export async function getRfLearnSession(gateId: string, sessionId: string): Prom
   let status = data.status as RfLearnStatus | 'expired';
   if (status === 'expired') status = 'no_response';
   // The device claims within a second when online; give it 12 s before calling it unreachable.
-  if (status === 'pending' && now - new Date(data.created_at as string).getTime() > 12_000) status = 'no_response';
+  if (status === 'pending' && now - new Date(data.created_at as string).getTime() > RF_LEARN_CLAIM_WINDOW_MS) status = 'no_response';
   // A device that rebooted mid-scan never reports: stop waiting a little after its window.
   if (status === 'listening' && now - new Date((data.claimed_at ?? data.created_at) as string).getTime() > RF_LEARN_TIMEOUT_MS + 10_000) {
     status = 'timeout';

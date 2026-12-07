@@ -342,7 +342,7 @@ npm run build    # production build (type-check + prerender)
 ### 3. Firmware
 
 1. Wire the radio modules (see [`CLAUDE.md`](CLAUDE.md#firmware-firmware) for the full table):
-   - FS1000A: VCC → VIN, GND → GND, DATA → **GPIO 4**, a 17.3 cm wire antenna.
+   - FS1000A: VCC → VIN, GND → GND, DATA → **GPIO 26 (D26)**, a 17.3 cm wire antenna.
    - MX-RM-5V: VCC → VIN, GND → GND, DATA → **GPIO 27 through a 1 kΩ / 2 kΩ divider** (the receiver outputs 5 V).
 2. Build and flash:
    ```bash
